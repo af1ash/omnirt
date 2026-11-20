@@ -84,14 +84,14 @@ class FeatherTalkEngine:
 
     def load_reference(self, dataset: Path, checkpoint: Path, hubert_checkpoint: Path, width: int, height: int) -> FeatherTalkState:
         import torch
-        from .model import Model, load_checkpoint_state
+        from .model import load_visual_model
         from .data_utils.feather_hubert.feather_hubert import load_feather_hubert
 
         paths = sorted((dataset / "full_body_img").glob("*.jpg"), key=lambda path: int(path.stem))
         if not paths:
             raise ValueError(f"No FeatherTalk frames in {dataset / 'full_body_img'}")
-        model = Model().to(self._device)
-        model.load_state_dict(load_checkpoint_state(str(checkpoint), self._device))
+        # model = Model().to(self._device)
+        model = load_visual_model(str(checkpoint), self._device)
         model.eval()
         hubert = load_feather_hubert(hubert_checkpoint, device=torch.device(self._device))
         self._model, self._hubert = model, hubert
@@ -104,9 +104,9 @@ class FeatherTalkEngine:
         model = avatar_state.model if avatar_state is not None else self._model
         if model is None:
             return
-        with torch.inference_mode():
-            model(torch.zeros(1, 6, 144, 144, device=self._device),
-                        torch.zeros(1, 40, 1024, device=self._device))
+        # with torch.inference_mode():
+        #     model(torch.zeros(1, 6, 144, 144, device=self._device),
+        #                 torch.zeros(1, 20, 1024, device=self._device))
 
     @staticmethod
     def _pcm(chunk: AudioChunk) -> np.ndarray:
