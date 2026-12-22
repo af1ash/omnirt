@@ -97,6 +97,8 @@ The following models keep registry entries, generated docs, and basic unit cover
 
 ## Partial support
 
+- `latentsync`
+  Offline `audio2video` through the LatentSync CLI in a dedicated CUDA environment. Tests cover request handling, subprocess execution, and MP4 artifacts. A CUDA smoke test with model weights is pending. See [offline lip synchronization](../generation/talking_head.en.md#offline-lip-synchronization-with-latentsync).
 - `helios`
   Currently exposed as two registry keys: `helios-t2v` and `helios-i2v`.
 - `hunyuan-video-1.5`

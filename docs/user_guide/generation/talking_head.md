@@ -73,6 +73,24 @@
 !!! info "SoulX 数字人模型是 script-backed 模型"
     当前 `soulx-flashtalk-14b`、`soulx-flashhead-1.3b` 与 `soulx-liveact-14b` 都需要独立模型后端环境、外部 SoulX 仓库 checkout、模型权重目录和 wav2vec 目录。OmniRT 自身保持轻量框架环境，模型后端准备脚本放在 `model_backends/` 下。
 
+## LatentSync 离线口型同步
+
+`latentsync` 接收模板视频和驱动音频，生成带同步音轨的 MP4。OmniRT 在独立的 LatentSync Python 环境中调用 checkout 的 `scripts.inference`。推理环境需要 CUDA、LatentSync 的依赖和配套权重。对于以 25 fps 读取模板帧的本地 checkout，使用 25 fps 模板可以保持原来的动作速度。
+
+```bash
+export OMNIRT_LATENTSYNC_REPO_PATH=/path/to/LatentSync
+export OMNIRT_LATENTSYNC_PYTHON_EXECUTABLE=.venv/bin/python
+export OMNIRT_LATENTSYNC_UNET_CONFIG=configs/unet/stage2_512.yaml
+export OMNIRT_LATENTSYNC_CHECKPOINT=checkpoints/latentsync_unet.pt
+
+omnirt generate --task audio2video --model latentsync --backend cuda \
+  --video inputs/template.mp4 --audio inputs/speech.wav --output-dir outputs
+```
+
+以上三个相对路径也是默认值，基于 LatentSync checkout 解析。使用支持 `--model_dir` 的 checkout 时，可通过 `OMNIRT_LATENTSYNC_MODEL_DIR` 指定 Whisper、VAE 和人脸检测等辅助权重所在的目录。`OMNIRT_LATENTSYNC_TIMEOUT` 可设置每次推理的超时秒数。
+
+Python 使用 `audio2video(model="latentsync", video="inputs/template.mp4", audio="inputs/speech.wav", backend="cuda")` 构造请求。HTTP 使用 `POST /v1/generate`，传入 `task: audio2video`、`model: latentsync` 和 `inputs.video`、`inputs.audio`。设置 `async_run: true` 后用返回的 `id` 查询 `GET /v1/jobs/{id}`。素材路径由运行推理的进程读取。
+
 ## 实时 WebSocket 接入
 
 上面的 `generate` / HTTP 示例适合离线生成 MP4。如果要把 OmniRT 作为实时数字人模型服务接到 [OpenTalking](https://github.com/zyairehhh/opentalking) 等前端，先准备 FlashTalk 模型后端，再启动 FlashTalk 兼容 WebSocket：

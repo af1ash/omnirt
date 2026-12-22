@@ -1,0 +1,155 @@
+from argparse import ArgumentParser
+from pathlib import Path
+import sys
+import time
+
+import numpy as np
+import pytest
+
+from omnirt import generate, validate
+from omnirt.backends.cpu_stub import CpuStubBackend
+from omnirt.cli.main import add_request_arguments, request_from_args
+from omnirt.core.media import save_video_frames
+from omnirt.requests import audio2video
+
+
+class FakeCudaBackend(CpuStubBackend):
+    name = "cuda"
+    device_name = "cuda"
+
+
+@pytest.fixture
+def latentsync_request(tmp_path, monkeypatch):
+    monkeypatch.setattr("omnirt.backends.CudaBackend", FakeCudaBackend)
+    repo = tmp_path / "LatentSync checkout"
+    script = repo / "scripts" / "inference.py"
+    script.parent.mkdir(parents=True)
+    (repo / "unet.yaml").touch()
+    (repo / "unet.pt").touch()
+    (repo / "model files").mkdir()
+    python = repo / "model venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(Path(sys.executable))
+    monkeypatch.setenv("OMNIRT_LATENTSYNC_REPO_PATH", str(repo))
+    monkeypatch.setenv("OMNIRT_LATENTSYNC_PYTHON_EXECUTABLE", "model venv/bin/python")
+    monkeypatch.setenv("OMNIRT_LATENTSYNC_UNET_CONFIG", "unet.yaml")
+    monkeypatch.setenv("OMNIRT_LATENTSYNC_CHECKPOINT", "unet.pt")
+    monkeypatch.setenv("OMNIRT_LATENTSYNC_MODEL_DIR", "model files")
+    monkeypatch.delenv("OMNIRT_LATENTSYNC_TIMEOUT", raising=False)
+
+    video = tmp_path / "template video.mp4"
+    audio = tmp_path / "driving audio.wav"
+    save_video_frames(video, np.zeros((2, 16, 16, 3), dtype=np.uint8), fps=25)
+    audio.write_bytes(b"driving audio")
+    script.write_text(
+        """import argparse
+from pathlib import Path
+import shutil
+import sys
+
+parser = argparse.ArgumentParser()
+for key in ('unet_config_path', 'inference_ckpt_path', 'model_dir', 'video_path', 'audio_path',
+            'inference_steps', 'guidance_scale', 'seed', 'video_out_path', 'temp_dir'):
+    parser.add_argument('--' + key, required=True)
+args = parser.parse_args()
+repo = Path.cwd()
+assert Path(sys.executable) == repo / 'model venv/bin/python'
+assert Path(args.unet_config_path) == repo / 'unet.yaml'
+assert Path(args.inference_ckpt_path) == repo / 'unet.pt'
+assert Path(args.model_dir) == repo / 'model files'
+assert Path(args.audio_path).read_bytes() == b'driving audio'
+assert (args.inference_steps, args.guidance_scale, args.seed) == ('4', '1.7', '123')
+assert Path(args.temp_dir).parent == Path(args.video_out_path).parent
+Path(args.temp_dir).mkdir()
+shutil.copyfile(args.video_path, args.video_out_path)
+""",
+        encoding="utf-8",
+    )
+    request = audio2video(
+        model="latentsync",
+        video=str(video),
+        audio=str(audio),
+        backend="cuda",
+        output_dir=str(tmp_path / "output files"),
+        num_inference_steps=4,
+        guidance_scale=1.7,
+        seed=123,
+    )
+    return request, script
+
+
+def test_latentsync_generates_mp4_through_registered_subprocess(latentsync_request):
+    request, _ = latentsync_request
+    result = generate(request)
+
+    assert result.metadata.execution_mode == "subprocess"
+    assert result.metadata.config_resolved["num_inference_steps"] == 4
+    (artifact,) = result.outputs
+    assert (artifact.kind, artifact.mime, artifact.width, artifact.height, artifact.num_frames) == (
+        "video", "video/mp4", 16, 16, 2,
+    )
+    path = Path(artifact.path)
+    assert path.read_bytes() == Path(request.inputs["video"]).read_bytes()
+    assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(
+    ("code", "error"),
+    [
+        (
+            "from pathlib import Path\n"
+            "import sys\n"
+            "output = Path(sys.argv[sys.argv.index('--video_out_path') + 1])\n"
+            "output.write_bytes(b'partial')\n"
+            "raise SystemExit('test failure')\n",
+            "test failure",
+        ),
+        ("pass", "did not produce an MP4"),
+    ],
+)
+def test_latentsync_does_not_publish_partial_or_missing_output(latentsync_request, code, error):
+    request, script = latentsync_request
+    script.write_text(code, encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match=error):
+        generate(request)
+
+    assert not list(Path(request.config["output_dir"]).iterdir())
+
+
+def test_latentsync_cli_accepts_video_and_validation_reports_missing_file(tmp_path):
+    audio = tmp_path / "voice.wav"
+    audio.touch()
+    parser = ArgumentParser()
+    add_request_arguments(parser)
+    args = parser.parse_args([
+        "--task", "audio2video", "--model", "latentsync", "--video", str(tmp_path / "missing.mp4"),
+        "--audio", str(audio), "--backend", "cpu-stub",
+    ])
+    request = request_from_args(args, parser)
+
+    assert request.inputs == {"video": str(tmp_path / "missing.mp4"), "audio": str(audio)}
+    validation = validate(request)
+    assert not validation.ok
+    assert "Input video does not exist locally" in validation.format_errors()
+
+
+def test_latentsync_async_http_job_returns_mp4_artifact(latentsync_request):
+    testclient = pytest.importorskip("fastapi.testclient")
+    from omnirt.server import create_app
+
+    request, _ = latentsync_request
+    with testclient.TestClient(create_app()) as client:
+        response = client.post("/v1/generate", json={**request.to_dict(), "async_run": True})
+        assert response.status_code == 200
+        job_id = response.json()["id"]
+        deadline = time.monotonic() + 5
+        while True:
+            job = client.get(f"/v1/jobs/{job_id}").json()
+            if job["state"] in {"succeeded", "failed", "cancelled"} or time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+
+    assert job["state"] == "succeeded", job
+    assert job["result"]["outputs"][0]["mime"] == "video/mp4"
+    assert Path(job["result"]["outputs"][0]["path"]).is_file()

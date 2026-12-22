@@ -115,12 +115,12 @@ def validate_request(request: GenerateRequest, *, backend: Optional[str] = None)
         if value is None or value == "":
             result.add_error(f"Missing required input {key!r} for model {spec.id!r}.")
 
-    for media_key, label in (("image", "image"), ("audio", "audio"), ("mask", "mask")):
+    for media_key in ("image", "audio", "mask", "video"):
         media_path = request.inputs.get(media_key)
         if isinstance(media_path, str) and media_path:
             path = Path(media_path).expanduser()
             if not path.exists():
-                result.add_error(f"Input {label} does not exist locally: {path}")
+                result.add_error(f"Input {media_key} does not exist locally: {path}")
 
     strength = result.resolved_config.get("strength")
     if strength is not None:

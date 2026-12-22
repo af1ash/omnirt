@@ -481,14 +481,19 @@ class AudioToVideoRequest(GenerateRequest):
         self,
         *,
         model: str,
-        image: str,
         audio: str,
+        image: Optional[str] = None,
+        video: Optional[str] = None,
         prompt: Optional[str] = None,
         backend: BackendName = "auto",
         config: Optional[Dict[str, Any]] = None,
         adapters: Optional[List[AdapterRef]] = None,
     ) -> None:
-        inputs: Dict[str, Any] = {"image": image, "audio": audio}
+        inputs: Dict[str, Any] = {"audio": audio}
+        if image is not None:
+            inputs["image"] = image
+        if video is not None:
+            inputs["video"] = video
         if prompt:
             inputs["prompt"] = prompt
         super().__init__(task="audio2video", model=model, backend=backend, inputs=inputs, config=dict(config or {}), adapters=adapters)

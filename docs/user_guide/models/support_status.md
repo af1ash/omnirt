@@ -97,6 +97,8 @@
 
 ## 部分支持
 
+- `latentsync`
+  提供离线 `audio2video`，通过独立 CUDA 环境调用 LatentSync CLI。已验证请求、子进程和 MP4 产物契约，CUDA 真机 smoke 待完成。见 [LatentSync 离线口型同步](../generation/talking_head.md#latentsync-离线口型同步)。
 - `helios`
   当前以 `helios-t2v` / `helios-i2v` 两个 registry key 形式提供。
 - `hunyuan-video-1.5`

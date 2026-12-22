@@ -104,6 +104,7 @@ def add_request_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--negative-prompt", help="Negative prompt for prompt-driven generation.")
     parser.add_argument("--reference-text", help="Reference transcript for text2audio voice cloning prompts.")
     parser.add_argument("--image", help="Input image for image-guided generation.")
+    parser.add_argument("--video", help="Template video for audio2video models that accept video input.")
     parser.add_argument("--mask", help="Input mask image for inpainting.")
     parser.add_argument("--audio", help="Input audio for audio2video generation.")
     parser.add_argument("--num-frames", type=int, help="Frame count for text2video or image2video generation.")
@@ -690,11 +691,14 @@ def request_from_args(args: argparse.Namespace, parser: argparse.ArgumentParser)
         inputs["image"] = args.image
         inputs["prompt"] = args.prompt
     else:
-        if not args.image:
-            parser.error("--image is required for --task audio2video")
+        if not args.image and not args.video:
+            parser.error("--image or --video is required for --task audio2video")
         if not args.audio:
             parser.error("--audio is required for --task audio2video")
-        inputs["image"] = args.image
+        if args.image:
+            inputs["image"] = args.image
+        if args.video:
+            inputs["video"] = args.video
         inputs["audio"] = args.audio
         if args.prompt:
             inputs["prompt"] = args.prompt

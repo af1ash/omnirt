@@ -73,6 +73,24 @@ Given a face portrait plus an audio clip, produce an MP4 where lips, head motion
 !!! info "SoulX avatar models are script-backed"
     `soulx-flashtalk-14b`, `soulx-flashhead-1.3b`, and `soulx-liveact-14b` require a separate model backend environment, external SoulX checkout, model checkpoint directory, and wav2vec directory. OmniRT itself stays as the lightweight framework environment, while model backend setup scripts live under `model_backends/`.
 
+## Offline lip synchronization with LatentSync
+
+`latentsync` takes a template video and driving audio and returns an MP4 with synchronized audio. OmniRT runs `scripts.inference` from the LatentSync checkout in a dedicated Python environment with CUDA, the LatentSync dependencies, and matching weights. Use a 25 fps template with checkouts that process input frames at 25 fps to preserve motion speed.
+
+```bash
+export OMNIRT_LATENTSYNC_REPO_PATH=/path/to/LatentSync
+export OMNIRT_LATENTSYNC_PYTHON_EXECUTABLE=.venv/bin/python
+export OMNIRT_LATENTSYNC_UNET_CONFIG=configs/unet/stage2_512.yaml
+export OMNIRT_LATENTSYNC_CHECKPOINT=checkpoints/latentsync_unet.pt
+
+omnirt generate --task audio2video --model latentsync --backend cuda \
+  --video inputs/template.mp4 --audio inputs/speech.wav --output-dir outputs
+```
+
+The three relative paths shown above are defaults and resolve from the LatentSync checkout. For checkouts that accept `--model_dir`, use `OMNIRT_LATENTSYNC_MODEL_DIR` to locate auxiliary weights such as Whisper, the VAE, and the face detector. Set `OMNIRT_LATENTSYNC_TIMEOUT` to specify a per-run timeout in seconds.
+
+For Python, build the request with `audio2video(model="latentsync", video="inputs/template.mp4", audio="inputs/speech.wav", backend="cuda")`. For HTTP, send `task: audio2video`, `model: latentsync`, `inputs.video`, and `inputs.audio` to `POST /v1/generate`. With `async_run: true`, use the returned `id` to query `GET /v1/jobs/{id}`. The inference process reads both inputs from its filesystem.
+
 ## Realtime WebSocket Integration
 
 The `generate` / HTTP examples above are for offline MP4 generation. To use OmniRT as the realtime avatar model service behind [OpenTalking](https://github.com/zyairehhh/opentalking) or similar frontends, prepare the FlashTalk model backend first, then start the FlashTalk-compatible WebSocket service:

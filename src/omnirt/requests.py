@@ -190,8 +190,9 @@ def image2video(
 def audio2video(
     *,
     model: str,
-    image: str,
     audio: str,
+    image: Optional[str] = None,
+    video: Optional[str] = None,
     prompt: Optional[str] = None,
     backend: BackendName = "auto",
     adapters: Optional[List[AdapterRef]] = None,
@@ -200,6 +201,7 @@ def audio2video(
     return AudioToVideoRequest(
         model=model,
         image=image,
+        video=video,
         audio=audio,
         prompt=prompt,
         backend=backend,
