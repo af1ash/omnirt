@@ -305,6 +305,31 @@ curl -sS -X POST http://127.0.0.1:9012/v1/text2audio/indextts \
 
 `OMNIRT_INDEXTTS_MAX_TEXT_TOKENS_PER_SEGMENT=80` with `OMNIRT_INDEXTTS_QUICK_STREAMING_TOKENS=4` controls text segment size after OpenTalking early-submit. For realtime conversations, use `OMNIRT_INDEXTTS_STREAMING_MODE=token_window`, `OMNIRT_INDEXTTS_TOKEN_WINDOW_SIZE=40`, `OMNIRT_INDEXTTS_TOKEN_WINDOW_HOP=96`, `OMNIRT_INDEXTTS_TOKEN_WINDOW_CONTEXT=8`, and `OMNIRT_INDEXTTS_TOKEN_WINDOW_OVERLAP_MS=60`: the first window stays at 40 speech tokens to balance first-audio latency and total generation time, while later windows decode every 96 tokens to reduce repeated vocoder work on longer replies. Set `OMNIRT_INDEXTTS_NUM_BEAMS=1` for the low-latency sampling path; beam search (`num_beams>1`) blocks GPT token streaming and increases first-segment latency.
 
+## IndexTTS-2.5 Resident Service
+
+Run this command in an IndexTTS environment that can import `indextts.infer_v2_5`. Set `OMNIRT_INDEXTTS_MODEL` to select the 2.5 inference engine, and point the model directory to the full IndexTTS-2.5 checkpoint, including `config.yaml` and `codec.pth`. The 2.5 checkout looks for `w2v-bert-2.0/`, `campplus_cn_common.bin`, and `bigvgan/` under the model directory's `hf_cache`.
+
+```bash
+OMNIRT_INDEXTTS_RUNTIME=1 \
+OMNIRT_INDEXTTS_MODEL=IndexTeam/IndexTTS-2.5 \
+OMNIRT_INDEXTTS_MODEL_DIR=/path/to/IndexTTS-2.5 \
+OMNIRT_INDEXTTS_CFG_PATH=/path/to/IndexTTS-2.5/config.yaml \
+OMNIRT_INDEXTTS_PROMPT_AUDIO=/path/to/prompt.wav \
+OMNIRT_INDEXTTS_LANG=EN \
+omnirt serve-text2audio --host 127.0.0.1 --port 9012
+```
+
+IndexTTS-2.5 uses native segment streaming, including for existing requests that specify `token_window`. The service defaults to `ZH` and accepts a language override in `config.lang` on the generic route or as top-level `lang` on `/v1/text2audio/indextts`. Set `OMNIRT_INDEXTTS_USE_BF16=1` on compatible devices. Enable `OMNIRT_INDEXTTS_USE_QWEN_EMO=1` and provide QwenEmotion weights for `use_emo_text`.
+
+Both routes can return a playable WAV once synthesis completes. Send `audio_format: wav` to request it. The default stays `pcm_s16le` for streaming clients.
+
+```bash
+curl -fsS http://127.0.0.1:9012/v1/text2audio/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"indextts","text":"Hello from IndexTTS 2.5.","audio_format":"wav","config":{"lang":"EN"}}' \
+  -o speech.wav
+```
+
 ## Deployment Notes
 
 ### CosyVoice on 146

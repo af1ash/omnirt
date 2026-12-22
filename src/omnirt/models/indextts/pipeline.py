@@ -19,6 +19,7 @@ from omnirt.core.types import Artifact, DependencyUnavailableError, GenerateRequ
         optional_inputs=("audio", "reference_text"),
         supported_config=(
             "model",
+            "lang",
             "voice",
             "max_text_tokens_per_segment",
             "quick_streaming_tokens",
@@ -60,8 +61,8 @@ from omnirt.core.types import Artifact, DependencyUnavailableError, GenerateRequ
         backend_status={"cuda": "supported", "cpu-stub": "validation-only"},
         chain_role="voice-generation",
         summary=(
-            "IndexTTS-2 resident text-to-audio service for OpenTalking TTS, with segment streaming "
-            "and experimental token-window streaming through `serve-text2audio`."
+            "Resident IndexTTS-2 and 2.5 text-to-audio service through `serve-text2audio`, "
+            "with experimental token-window streaming for IndexTTS-2."
         ),
         example=(
             "OMNIRT_INDEXTTS_RUNTIME=1 omnirt serve-text2audio --host 0.0.0.0 --port 9012"

@@ -13,7 +13,7 @@ import queue
 import random
 from inspect import Parameter, signature
 import threading
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Generator
 
 import numpy as np
 import torch
@@ -23,6 +23,7 @@ log = logging.getLogger("uvicorn.error")
 
 DEFAULT_SEGMENT_MAX_TEXT_TOKENS_PER_SEGMENT = 24
 DEFAULT_TOKEN_WINDOW_MAX_TEXT_TOKENS_PER_SEGMENT = 80
+DEFAULT_V25_MAX_TEXT_TOKENS_PER_SEGMENT = 120
 DEFAULT_QUICK_STREAMING_TOKENS = 4
 DEFAULT_DO_SAMPLE = True
 DEFAULT_TOP_P = 0.8
@@ -145,8 +146,8 @@ def _empty_accelerator_cache(device: Any) -> None:
         empty_cache()
 
 
-def _tensor_to_i16_pcm(audio: Any) -> np.ndarray:
-    if isinstance(audio, (str, bytes, list, tuple, dict)):
+def _tensor_to_i16_pcm(audio: Any, *, already_scaled: bool = False) -> np.ndarray:
+    if audio is None or isinstance(audio, (str, bytes, list, tuple, dict)):
         return np.zeros(0, dtype=np.int16)
     if hasattr(audio, "detach"):
         audio = audio.detach()
@@ -161,8 +162,7 @@ def _tensor_to_i16_pcm(audio: Any) -> np.ndarray:
     if np.issubdtype(arr.dtype, np.integer):
         return np.clip(arr, -32768, 32767).astype(np.int16)
     arr = arr.astype(np.float32, copy=False)
-    peak = float(np.nanmax(np.abs(arr))) if arr.size else 0.0
-    if peak <= 1.5:
+    if not already_scaled and float(np.nanmax(np.abs(arr))) <= 1.5:
         arr = arr * 32767.0
     return np.clip(np.round(arr), -32768, 32767).astype(np.int16)
 
@@ -273,6 +273,9 @@ class IndexTTSStreamingRuntime:
         interval_silence_ms: int = 0,
         device: str = "auto",
         use_fp16: bool | None = None,
+        use_bf16: bool = False,
+        use_qwen_emo: bool = False,
+        lang: str = "ZH",
         use_cuda_kernel: bool = False,
         use_deepspeed: bool = False,
         w2v_bert_dir: str = "",
@@ -293,6 +296,7 @@ class IndexTTSStreamingRuntime:
         token_window_overlap_ms: int = DEFAULT_TOKEN_WINDOW_OVERLAP_MS,
     ) -> None:
         self.model = model
+        self.model_version = "2.5" if model.strip().rsplit("/", 1)[-1].casefold() == "indextts-2.5" else "2"
         self.model_dir = str(Path(model_dir).expanduser()) if model_dir else ""
         self.cfg_path = str(Path(cfg_path).expanduser()) if cfg_path else ""
         self.prompt_audio = str(Path(prompt_audio).expanduser()) if prompt_audio else ""
@@ -300,18 +304,24 @@ class IndexTTSStreamingRuntime:
         self.sample_rate = int(sample_rate)
         self.model_sample_rate = int(model_sample_rate)
         self.chunk_ms = float(chunk_ms)
-        self.streaming_mode = _normalize_streaming_mode(streaming_mode)
+        self.streaming_mode = "segment" if self.model_version == "2.5" else _normalize_streaming_mode(streaming_mode)
         if max_text_tokens_per_segment is None:
-            max_text_tokens_per_segment = (
-                DEFAULT_TOKEN_WINDOW_MAX_TEXT_TOKENS_PER_SEGMENT
-                if self.streaming_mode == "token_window"
-                else DEFAULT_SEGMENT_MAX_TEXT_TOKENS_PER_SEGMENT
-            )
+            if self.model_version == "2.5":
+                max_text_tokens_per_segment = DEFAULT_V25_MAX_TEXT_TOKENS_PER_SEGMENT
+            elif self.streaming_mode == "token_window":
+                max_text_tokens_per_segment = DEFAULT_TOKEN_WINDOW_MAX_TEXT_TOKENS_PER_SEGMENT
+            else:
+                max_text_tokens_per_segment = DEFAULT_SEGMENT_MAX_TEXT_TOKENS_PER_SEGMENT
         self.max_text_tokens_per_segment = max(1, int(max_text_tokens_per_segment))
         self.quick_streaming_tokens = max(0, int(quick_streaming_tokens))
         self.interval_silence_ms = max(0, int(interval_silence_ms))
         self.device = _normalize_device(device)
-        self.use_fp16 = _default_use_fp16(self.device) if use_fp16 is None else bool(use_fp16)
+        self.use_fp16 = self.model_version == "2" and (
+            _default_use_fp16(self.device) if use_fp16 is None else bool(use_fp16)
+        )
+        self.use_bf16 = self.model_version == "2.5" and self.device != "cpu" and bool(use_bf16)
+        self.use_qwen_emo = bool(use_qwen_emo)
+        self.lang = lang.strip().upper() or "ZH"
         self.use_cuda_kernel = bool(use_cuda_kernel) and _device_kind(self.device) != "npu"
         self.use_deepspeed = bool(use_deepspeed)
         self.w2v_bert_dir = str(Path(w2v_bert_dir).expanduser()) if w2v_bert_dir else ""
@@ -331,6 +341,7 @@ class IndexTTSStreamingRuntime:
         self.token_window_overlap_ms = max(0, int(token_window_overlap_ms))
         self._engine: Any | None = None
         self._engine_lock = threading.Lock()
+        self._segment_lock = threading.Lock()
 
     def status(self) -> dict[str, object]:
         model_dir = Path(self.model_dir) if self.model_dir else Path("")
@@ -342,10 +353,13 @@ class IndexTTSStreamingRuntime:
         prompt_audio_exists = bool(self.prompt_audio) and prompt_audio.is_file()
         voices_dir_exists = bool(self.voices_dir) and voices_dir.is_dir()
         token_window = self.streaming_mode == "token_window"
+        is_v25 = self.model_version == "2.5"
+        codec_exists = not is_v25 or (model_dir_exists and (model_dir / "codec.pth").is_file())
         return {
             "id": "indextts",
             "model": self.model,
-            "ready": model_dir_exists and cfg_path_exists and prompt_audio_exists,
+            "model_version": self.model_version,
+            "ready": model_dir_exists and cfg_path_exists and prompt_audio_exists and codec_exists,
             "model_dir": self.model_dir,
             "model_dir_exists": model_dir_exists,
             "cfg_path": self.cfg_path,
@@ -362,7 +376,10 @@ class IndexTTSStreamingRuntime:
             "streaming_granularity": "token_window" if token_window else "segment",
             "model_internal_streaming": token_window,
             "streaming_experimental": token_window,
-            "streaming_note": TOKEN_WINDOW_STREAMING_NOTE if token_window else STREAMING_NOTE,
+            "streaming_note": TOKEN_WINDOW_STREAMING_NOTE if token_window else (
+                "IndexTTS-2.5 uses native segment streaming." if is_v25 else STREAMING_NOTE
+            ),
+            **({"lang": self.lang, "use_bf16": self.use_bf16, "codec_checkpoint_exists": codec_exists} if is_v25 else {}),
             "max_text_tokens_per_segment": self.max_text_tokens_per_segment,
             "quick_streaming_tokens": self.quick_streaming_tokens,
             "interval_silence_ms": self.interval_silence_ms,
@@ -403,6 +420,8 @@ class IndexTTSStreamingRuntime:
         }
 
     def _config_streaming_mode(self, config: dict[str, Any] | None = None) -> str:
+        if self.model_version == "2.5":
+            return self.streaming_mode
         config = dict(config or {})
         return _normalize_streaming_mode(config.get("streaming_mode") or self.streaming_mode)
 
@@ -422,6 +441,8 @@ class IndexTTSStreamingRuntime:
             raise RuntimeError(f"IndexTTS model directory does not exist: {self.model_dir}")
         if not status["cfg_path_exists"]:
             raise RuntimeError(f"IndexTTS config does not exist: {self.cfg_path}")
+        if status.get("codec_checkpoint_exists") is False:
+            raise RuntimeError(f"IndexTTS-2.5 codec checkpoint does not exist: {Path(self.model_dir) / 'codec.pth'}")
         effective_prompt = prompt_audio if prompt_audio is not None else self.prompt_audio
         if not effective_prompt or not Path(effective_prompt).is_file():
             raise RuntimeError(f"IndexTTS prompt audio does not exist: {effective_prompt}")
@@ -432,19 +453,28 @@ class IndexTTSStreamingRuntime:
         with self._engine_lock:
             if self._engine is not None:
                 return self._engine
-            module = importlib.import_module("indextts.infer_v2")
+            module_name = "indextts.infer_v2_5" if self.model_version == "2.5" else "indextts.infer_v2"
+            try:
+                module = importlib.import_module(module_name)
+            except ModuleNotFoundError as exc:
+                if exc.name not in {"indextts", module_name}:
+                    raise
+                raise RuntimeError(f"Install an IndexTTS checkout that provides {module_name}.") from exc
             cls = getattr(module, "IndexTTS2", None)
             if cls is None:
-                raise RuntimeError("indextts.infer_v2 does not expose IndexTTS2")
-            self._patch_local_runtime_assets(module)
+                raise RuntimeError(f"{module_name} does not expose IndexTTS2")
             _ensure_torch_npu_for_device(self.device)
             kwargs = {
                 "cfg_path": self.cfg_path,
                 "model_dir": self.model_dir,
-                "use_fp16": self.use_fp16,
                 "use_cuda_kernel": self.use_cuda_kernel,
                 "use_deepspeed": self.use_deepspeed,
             }
+            if self.model_version == "2.5":
+                kwargs.update(use_bf16=self.use_bf16, use_qwen_emo=self.use_qwen_emo)
+            else:
+                self._patch_local_runtime_assets(module)
+                kwargs["use_fp16"] = self.use_fp16
             if self.device != "auto":
                 kwargs["device"] = self.device
             self._engine = cls(**kwargs)
@@ -559,25 +589,41 @@ class IndexTTSStreamingRuntime:
         warm_text = text.strip()
         if not warm_text:
             return
+        iterator = self._infer_segments(engine, warm_text, self.prompt_audio, {})
+        try:
+            for idx, _ in enumerate(iterator):
+                if idx + 1 >= max(1, int(max_chunks)):
+                    break
+        finally:
+            iterator.close()
+
+    def _infer_segments(
+        self, engine: Any, text: str, prompt_audio: str, config: dict[str, Any]
+    ) -> Generator[Any, None, None]:
         infer = getattr(engine, "infer", None)
         if not callable(infer):
-            raise RuntimeError("IndexTTS2 runtime does not expose infer().")
+            raise RuntimeError("IndexTTS runtime does not expose infer().")
         infer_params = signature(infer).parameters
+        max_tokens = int(config.get("max_text_tokens_per_segment") or self.max_text_tokens_per_segment)
+        quick_tokens = config.get("quick_streaming_tokens")
+        silence_ms = config.get("interval_silence_ms")
         kwargs: dict[str, Any] = {
             "stream_return": True,
-            "max_text_tokens_per_segment": self.max_text_tokens_per_segment,
-            "interval_silence": self.interval_silence_ms,
-            **self._generation_kwargs(),
+            "max_text_tokens_per_segment": max(1, max_tokens),
+            "interval_silence": max(0, int(silence_ms if silence_ms is not None else self.interval_silence_ms)),
+            **self._generation_kwargs(config),
+            **_indextts_emotion_kwargs(config),
         }
+        if self.model_version == "2.5":
+            kwargs["lang"] = str(config.get("lang") or self.lang).strip().upper() or self.lang
+        quick_tokens = max(0, int(quick_tokens if quick_tokens is not None else self.quick_streaming_tokens))
         accepts_kwargs = any(param.kind == Parameter.VAR_KEYWORD for param in infer_params.values())
         if "more_segment_before" in infer_params:
-            kwargs["more_segment_before"] = self.quick_streaming_tokens
+            kwargs["more_segment_before"] = quick_tokens
         elif "quick_streaming_tokens" in infer_params or accepts_kwargs:
-            kwargs["quick_streaming_tokens"] = self.quick_streaming_tokens
-        iterator = infer(str(Path(self.prompt_audio)), warm_text, None, **kwargs)
-        for idx, _ in enumerate(iterator):
-            if idx + 1 >= max(1, int(max_chunks)):
-                break
+            kwargs["quick_streaming_tokens"] = quick_tokens
+        with self._segment_lock:
+            yield from infer(str(Path(prompt_audio)), text, None, **kwargs)
 
     async def synthesize_pcm_stream(
         self,
@@ -1134,13 +1180,6 @@ class IndexTTSStreamingRuntime:
             return
         self._validate_inputs(prompt_audio)
         engine = self._load_engine()
-        infer = getattr(engine, "infer", None)
-        if not callable(infer):
-            raise RuntimeError("IndexTTS2 runtime does not expose infer().")
-        infer_params = signature(infer).parameters
-        max_tokens = int(config.get("max_text_tokens_per_segment") or self.max_text_tokens_per_segment)
-        quick_tokens = int(config.get("quick_streaming_tokens") or self.quick_streaming_tokens)
-        silence_ms = int(config.get("interval_silence_ms") if config.get("interval_silence_ms") is not None else self.interval_silence_ms)
 
         def worker() -> None:
             try:
@@ -1149,21 +1188,8 @@ class IndexTTSStreamingRuntime:
                 emitted_chunks = 0
                 emitted_bytes = 0
                 emitted_segments = 0
-                kwargs: dict[str, Any] = {
-                    "stream_return": True,
-                    "max_text_tokens_per_segment": max(1, max_tokens),
-                    "interval_silence": max(0, silence_ms),
-                    **self._generation_kwargs(config),
-                    **_indextts_emotion_kwargs(config),
-                }
-                accepts_kwargs = any(param.kind == Parameter.VAR_KEYWORD for param in infer_params.values())
-                if "more_segment_before" in infer_params:
-                    kwargs["more_segment_before"] = max(0, quick_tokens)
-                elif "quick_streaming_tokens" in infer_params or accepts_kwargs:
-                    kwargs["quick_streaming_tokens"] = max(0, quick_tokens)
-                iterator = infer(str(Path(prompt_audio)), text, None, **kwargs)
-                for item in iterator:
-                    pcm = _tensor_to_i16_pcm(item)
+                for item in self._infer_segments(engine, text, prompt_audio, config):
+                    pcm = _tensor_to_i16_pcm(item, already_scaled=self.model_version == "2.5")
                     if pcm.size == 0:
                         continue
                     emitted_segments += 1
@@ -1176,14 +1202,12 @@ class IndexTTSStreamingRuntime:
                         out_q.put(chunk)
                 total_ms = (time.perf_counter() - started) * 1000.0
                 log.info(
-                    "IndexTTS stream finished | first_chunk_ms=%s total_ms=%.1f segments=%d chunks=%d bytes=%d max_tokens=%d quick_tokens=%d",
+                    "IndexTTS stream finished | first_chunk_ms=%s total_ms=%.1f segments=%d chunks=%d bytes=%d",
                     "none" if first_chunk_ms is None else f"{first_chunk_ms:.1f}",
                     total_ms,
                     emitted_segments,
                     emitted_chunks,
                     emitted_bytes,
-                    max(1, max_tokens),
-                    max(0, quick_tokens),
                 )
             except BaseException as exc:  # noqa: BLE001
                 out_q.put(exc)
@@ -1230,6 +1254,9 @@ def create_indextts_runtime_from_env() -> IndexTTSStreamingRuntime:
         interval_silence_ms=_env_int("OMNIRT_INDEXTTS_INTERVAL_SILENCE_MS", 0),
         device=os.environ.get("OMNIRT_INDEXTTS_DEVICE", "auto").strip() or "auto",
         use_fp16=_env_optional_bool("OMNIRT_INDEXTTS_USE_FP16"),
+        use_bf16=_env_bool("OMNIRT_INDEXTTS_USE_BF16"),
+        use_qwen_emo=_env_bool("OMNIRT_INDEXTTS_USE_QWEN_EMO"),
+        lang=os.environ.get("OMNIRT_INDEXTTS_LANG", "ZH"),
         use_cuda_kernel=_env_bool("OMNIRT_INDEXTTS_USE_CUDA_KERNEL", False),
         use_deepspeed=_env_bool("OMNIRT_INDEXTTS_USE_DEEPSPEED", False),
         w2v_bert_dir=os.environ.get("OMNIRT_INDEXTTS_W2V_BERT_DIR", "").strip()

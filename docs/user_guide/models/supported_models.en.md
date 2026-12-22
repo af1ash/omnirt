@@ -23,7 +23,7 @@ Models are organized by the digital-human production chain rather than by a gene
 | Registry id | Task | Tier | Maturity | Realtime | Summary |
 |---|---|---|---|---|---|
 | `cosyvoice3-triton-trtllm` | `text2audio` | core | beta | no | CosyVoice3 text-to-audio generation through a CUDA Triton/TensorRT-LLM service endpoint. |
-| `indextts` | `text2audio` | adjacent | beta | yes | IndexTTS-2 resident text-to-audio service for OpenTalking TTS, with segment streaming and experimental token-window streaming through `serve-text2audio`. |
+| `indextts` | `text2audio` | adjacent | beta | yes | Resident IndexTTS-2 and 2.5 text-to-audio service through `serve-text2audio`, with experimental token-window streaming for IndexTTS-2. |
 | `soulx-podcast-1.7b` | `text2audio` | core | beta | no | SoulX-Podcast text-to-audio generation through a FastAPI service endpoint. |
 | `vllm-omni-speech` | `text2audio` | core | beta | no | vLLM-Omni OpenAI-compatible speech generation through /v1/audio/speech. |
 

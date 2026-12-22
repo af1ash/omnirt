@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import io
+import wave
+
 import pytest
 
 fastapi = pytest.importorskip("fastapi")
@@ -8,6 +11,39 @@ pytest.importorskip("fastapi.testclient")
 from fastapi.testclient import TestClient
 
 from omnirt.server import create_app
+
+
+@pytest.mark.parametrize(
+    ("path", "language"),
+    [("stream", {"config": {"lang": "EN"}}), ("indextts", {"lang": "EN"})],
+)
+def test_indextts25_routes_return_playable_wav(monkeypatch, path, language) -> None:
+    class FakeRuntime:
+        sample_rate = 16000
+        model = "IndexTeam/IndexTTS-2.5"
+
+        async def synthesize_pcm_stream(self, text, *, voice=None, config=None):
+            assert config["lang"] == "EN"
+            if text == "empty":
+                return
+            yield b"\x01\x00"
+            yield b"\xff\xff"
+
+    from omnirt.server.text2audio_app import create_text2audio_app
+
+    monkeypatch.setenv("OMNIRT_INDEXTTS_RUNTIME", "1")
+    monkeypatch.setattr("omnirt.server.text2audio_app.create_indextts_runtime_from_env", FakeRuntime)
+    client = TestClient(create_text2audio_app())
+    url = f"/v1/text2audio/{path}"
+    payload = {"text": "Hello", "model": FakeRuntime.model, "audio_format": "wav", **language}
+    response = client.post(url, json=payload)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "audio/wav"
+    with wave.open(io.BytesIO(response.content), "rb") as wav:
+        assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth(), wav.getnframes()) == (16000, 1, 2, 2)
+        assert wav.readframes(2) == b"\x01\x00\xff\xff"
+    assert client.post(url, json={**payload, "text": "empty"}).status_code == 502
 
 
 def test_text2audio_indextts_streams_l16_chunks(monkeypatch) -> None:

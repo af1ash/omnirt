@@ -305,6 +305,31 @@ curl -sS -X POST http://127.0.0.1:9012/v1/text2audio/indextts \
 
 `OMNIRT_INDEXTTS_MAX_TEXT_TOKENS_PER_SEGMENT=80` 与 `OMNIRT_INDEXTTS_QUICK_STREAMING_TOKENS=4` 控制 OpenTalking 早提交后的文本段大小。实时对话推荐 `OMNIRT_INDEXTTS_STREAMING_MODE=token_window`、`OMNIRT_INDEXTTS_TOKEN_WINDOW_SIZE=40`、`OMNIRT_INDEXTTS_TOKEN_WINDOW_HOP=96`、`OMNIRT_INDEXTTS_TOKEN_WINDOW_CONTEXT=8`、`OMNIRT_INDEXTTS_TOKEN_WINDOW_OVERLAP_MS=60`：首窗保持 40 个 speech token，在首包速度和总耗时之间取得更稳的平衡，后续每 96 个 token 解码一次，减少长回复重复 vocoder 解码次数。低延迟实时链路建议设置 `OMNIRT_INDEXTTS_NUM_BEAMS=1`；beam search（`num_beams>1`）会阻塞 GPT token streaming，并提高首段延迟。
 
+## IndexTTS-2.5 常驻服务
+
+在已能导入 `indextts.infer_v2_5` 的 IndexTTS 虚拟环境中运行下面的命令。`OMNIRT_INDEXTTS_MODEL` 选择 2.5 的推理实现，模型目录使用 `IndexTeam/IndexTTS-2.5` 的完整权重，包括 `config.yaml` 和 `codec.pth`。2.5 checkout 从模型目录下的 `hf_cache` 加载 `w2v-bert-2.0/`、`campplus_cn_common.bin` 和 `bigvgan/`。已有资源可以按此布局复用。
+
+```bash
+OMNIRT_INDEXTTS_RUNTIME=1 \
+OMNIRT_INDEXTTS_MODEL=IndexTeam/IndexTTS-2.5 \
+OMNIRT_INDEXTTS_MODEL_DIR=/path/to/IndexTTS-2.5 \
+OMNIRT_INDEXTTS_CFG_PATH=/path/to/IndexTTS-2.5/config.yaml \
+OMNIRT_INDEXTTS_PROMPT_AUDIO=/path/to/prompt.wav \
+OMNIRT_INDEXTTS_LANG=ZH \
+omnirt serve-text2audio --host 127.0.0.1 --port 9012
+```
+
+2.5 使用模型原生的分段流式推理。带 `streaming_mode: token_window` 的现有客户端请求也按分段模式执行。默认语言是 `ZH`，通用路由可用 `config.lang` 覆盖，兼容路由 `/v1/text2audio/indextts` 使用顶层 `lang`。支持 BF16 的设备可设置 `OMNIRT_INDEXTTS_USE_BF16=1`。需要通过 `use_emo_text` 控制情绪时，设置 `OMNIRT_INDEXTTS_USE_QWEN_EMO=1` 并准备 QwenEmotion 权重。
+
+两个路由均可显式传 `audio_format: wav`，等待整段生成后返回可直接播放的 WAV。实时客户端继续使用默认的 `pcm_s16le` 流。
+
+```bash
+curl -fsS http://127.0.0.1:9012/v1/text2audio/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"indextts","text":"你好，这是 IndexTTS 2.5 测试。","audio_format":"wav","config":{"lang":"ZH"}}' \
+  -o speech.wav
+```
+
 ## 部署建议
 
 ### CosyVoice on 146

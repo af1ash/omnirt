@@ -12,6 +12,60 @@ from omnirt.models.indextts.runtime import (
 )
 
 
+def test_indextts25_loads_native_engine_and_streams_scaled_pcm(monkeypatch, tmp_path) -> None:
+    model_dir = tmp_path / "IndexTeam__IndexTTS-2.5"
+    model_dir.mkdir()
+    (model_dir / "config.yaml").touch()
+    prompt = tmp_path / "prompt.wav"
+    prompt.touch()
+    monkeypatch.setenv("OMNIRT_INDEXTTS_MODEL", "IndexTeam/IndexTTS-2.5")
+    monkeypatch.setenv("OMNIRT_LOCAL_AUDIO_MODEL_ROOT", str(tmp_path))
+    monkeypatch.setenv("OMNIRT_INDEXTTS_PROMPT_AUDIO", str(prompt))
+    monkeypatch.setenv("OMNIRT_INDEXTTS_STREAMING_MODE", "token_window")
+    monkeypatch.setenv("OMNIRT_INDEXTTS_DEVICE", "cuda:0")
+    monkeypatch.setenv("OMNIRT_INDEXTTS_USE_BF16", "1")
+    monkeypatch.setenv("OMNIRT_INDEXTTS_USE_QWEN_EMO", "1")
+    monkeypatch.setenv("OMNIRT_INDEXTTS_LANG", "en")
+    calls = []
+
+    class FakeIndexTTS25:
+        def __init__(self, *, cfg_path, model_dir, device, use_bf16, use_cuda_kernel, use_deepspeed, use_qwen_emo):
+            calls.append((cfg_path, model_dir, device, use_bf16, use_qwen_emo))
+
+        def infer(self, spk_audio_prompt, text, output_path, lang, *, stream_return, more_segment_before, **kwargs):
+            assert spk_audio_prompt == str(prompt)
+            assert stream_return
+            assert output_path is None
+            calls.append((text, lang, more_segment_before, kwargs["max_text_tokens_per_segment"]))
+            yield np.full(2205, 1.25, dtype=np.float32)
+            yield None
+
+    monkeypatch.setitem(sys.modules, "indextts.infer_v2_5", SimpleNamespace(IndexTTS2=FakeIndexTTS25))
+    runtime = create_indextts_runtime_from_env()
+    assert runtime.status()["ready"] is False
+    with pytest.raises(RuntimeError, match="codec.pth"):
+        runtime.warmup()
+    (model_dir / "codec.pth").touch()
+    assert runtime.status()["ready"] is True
+    assert runtime.status()["model_version"] == "2.5"
+    assert runtime.status()["streaming_mode"] == "segment"
+    assert runtime.status()["model_internal_streaming"] is False
+    runtime.warmup(text="warmup")
+
+    async def collect() -> bytes:
+        return b"".join([chunk async for chunk in runtime.synthesize_pcm_stream(
+            "你好。", config={"lang": "zh", "streaming_mode": "token_window", "quick_streaming_tokens": 0}
+        )])
+
+    pcm = np.frombuffer(asyncio.run(collect()), dtype="<i2")
+    np.testing.assert_array_equal(pcm, np.ones(1600, dtype=np.int16))
+    assert calls == [
+        (str(model_dir / "config.yaml"), str(model_dir), "cuda:0", True, True),
+        ("warmup", "EN", 4, 120),
+        ("你好。", "ZH", 0, 120),
+    ]
+
+
 def test_indextts_runtime_yields_first_segment_before_second_finishes(monkeypatch, tmp_path) -> None:
     async def run() -> None:
         prompt = tmp_path / "prompt.wav"
