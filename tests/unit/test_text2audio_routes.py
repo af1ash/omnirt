@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import io
+import struct
 import wave
 
+import numpy as np
 import pytest
 
 fastapi = pytest.importorskip("fastapi")
@@ -14,35 +16,60 @@ from omnirt.server import create_app
 
 
 @pytest.mark.parametrize(
-    ("path", "language"),
-    [("stream", {"config": {"lang": "EN"}}), ("indextts", {"lang": "EN"})],
+    ("path", "options", "model_version"),
+    [
+        ("stream", {"audio_format": "wav", "config": {"lang": "EN"}}, "2"),
+        ("indextts", {"audio_format": "wav", "lang": "EN"}, "2.5"),
+        ("stream", {"stream": False, "config": {"lang": "EN"}}, "2.5"),
+        ("indextts", {"streaming": False, "lang": "EN"}, "2.5"),
+    ],
 )
-def test_indextts25_routes_return_playable_wav(monkeypatch, path, language) -> None:
-    class FakeRuntime:
-        sample_rate = 16000
-        model = "IndexTeam/IndexTTS-2.5"
-
-        async def synthesize_pcm_stream(self, text, *, voice=None, config=None):
-            assert config["lang"] == "EN"
-            if text == "empty":
-                return
-            yield b"\x01\x00"
-            yield b"\xff\xff"
-
+def test_indextts_file_routes_encode_the_complete_model_waveform(monkeypatch, tmp_path, path, options, model_version) -> None:
+    from omnirt.models.indextts.runtime import IndexTTSStreamingRuntime
     from omnirt.server.text2audio_app import create_text2audio_app
 
+    prompt = tmp_path / "prompt.wav"
+    cfg = tmp_path / "config.yaml"
+    for file in (prompt, cfg, tmp_path / "codec.pth"):
+        file.touch()
+    runtime = IndexTTSStreamingRuntime(
+        model=f"IndexTeam/IndexTTS-{model_version}",
+        model_dir=str(tmp_path),
+        cfg_path=str(cfg),
+        prompt_audio=str(prompt),
+        model_sample_rate=22050,
+    )
+
+    class FakeIndexTTS:
+        def infer(self, spk_audio_prompt, text, output_path, *, stream_return, lang=None, **kwargs):
+            assert spk_audio_prompt == str(prompt)
+            assert output_path is None
+            assert stream_return is False
+            assert lang == ("EN" if model_version == "2.5" else None)
+            if text == "empty":
+                return None
+            samples = np.linspace(1000, -1000, 2400, dtype=np.int16)
+            # The upstream checkout uses (samples, 1); LiveTalk's 2.5 fork uses (1, samples).
+            mono = samples[None, :] if path == "indextts" else samples[:, None]
+            return 24000, mono
+
+    runtime._engine = FakeIndexTTS()
     monkeypatch.setenv("OMNIRT_INDEXTTS_RUNTIME", "1")
-    monkeypatch.setattr("omnirt.server.text2audio_app.create_indextts_runtime_from_env", FakeRuntime)
+    monkeypatch.setattr("omnirt.server.text2audio_app.create_indextts_runtime_from_env", lambda: runtime)
     client = TestClient(create_text2audio_app())
     url = f"/v1/text2audio/{path}"
-    payload = {"text": "Hello", "model": FakeRuntime.model, "audio_format": "wav", **language}
+    payload = {"text": "Hello", "model": runtime.model, **options}
     response = client.post(url, json=payload)
 
     assert response.status_code == 200
     assert response.headers["content-type"] == "audio/wav"
+    assert response.headers["content-disposition"] == 'attachment; filename="speech.wav"'
+    assert int(response.headers["content-length"]) == len(response.content)
     with wave.open(io.BytesIO(response.content), "rb") as wav:
-        assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth(), wav.getnframes()) == (16000, 1, 2, 2)
-        assert wav.readframes(2) == b"\x01\x00\xff\xff"
+        assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth(), wav.getnframes()) == (16000, 1, 2, 1600)
+        assert wav.readframes(1) == struct.pack("<h", 1000)
+        wav.setpos(1599)
+        assert wav.readframes(1) == struct.pack("<h", -1000)
     assert client.post(url, json={**payload, "text": "empty"}).status_code == 502
 
 

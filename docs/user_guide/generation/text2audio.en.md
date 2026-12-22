@@ -321,7 +321,7 @@ omnirt serve-text2audio --host 127.0.0.1 --port 9012
 
 IndexTTS-2.5 uses native segment streaming, including for existing requests that specify `token_window`. The service defaults to `ZH` and accepts a language override in `config.lang` on the generic route or as top-level `lang` on `/v1/text2audio/indextts`. Set `OMNIRT_INDEXTTS_USE_BF16=1` on compatible devices. Enable `OMNIRT_INDEXTTS_USE_QWEN_EMO=1` and provide QwenEmotion weights for `use_emo_text`.
 
-Both routes can return a playable WAV once synthesis completes. Send `audio_format: wav` to request it. The default stays `pcm_s16le` for streaming clients.
+Send `audio_format: wav` or `stream: false` to either route to download the completed waveform as `audio/wav`. The server uses the sample rate returned by the model when converting the waveform. The compatibility route also accepts `streaming: false`. Streaming clients receive `pcm_s16le` by default.
 
 ```bash
 curl -fsS http://127.0.0.1:9012/v1/text2audio/stream \

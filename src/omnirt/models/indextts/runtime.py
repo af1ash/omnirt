@@ -341,7 +341,8 @@ class IndexTTSStreamingRuntime:
         self.token_window_overlap_ms = max(0, int(token_window_overlap_ms))
         self._engine: Any | None = None
         self._engine_lock = threading.Lock()
-        self._segment_lock = threading.Lock()
+        # IndexTTS caches speaker and emotion conditioning on the shared engine.
+        self._inference_lock = threading.Lock()
 
     def status(self) -> dict[str, object]:
         model_dir = Path(self.model_dir) if self.model_dir else Path("")
@@ -597,18 +598,13 @@ class IndexTTSStreamingRuntime:
         finally:
             iterator.close()
 
-    def _infer_segments(
-        self, engine: Any, text: str, prompt_audio: str, config: dict[str, Any]
-    ) -> Generator[Any, None, None]:
-        infer = getattr(engine, "infer", None)
+    def _infer_kwargs(self, infer: Any, config: dict[str, Any], *, stream_return: bool) -> dict[str, Any]:
         if not callable(infer):
             raise RuntimeError("IndexTTS runtime does not expose infer().")
-        infer_params = signature(infer).parameters
         max_tokens = int(config.get("max_text_tokens_per_segment") or self.max_text_tokens_per_segment)
-        quick_tokens = config.get("quick_streaming_tokens")
         silence_ms = config.get("interval_silence_ms")
         kwargs: dict[str, Any] = {
-            "stream_return": True,
+            "stream_return": stream_return,
             "max_text_tokens_per_segment": max(1, max_tokens),
             "interval_silence": max(0, int(silence_ms if silence_ms is not None else self.interval_silence_ms)),
             **self._generation_kwargs(config),
@@ -616,14 +612,55 @@ class IndexTTSStreamingRuntime:
         }
         if self.model_version == "2.5":
             kwargs["lang"] = str(config.get("lang") or self.lang).strip().upper() or self.lang
+        if not stream_return:
+            return kwargs
+
+        infer_params = signature(infer).parameters
+        quick_tokens = config.get("quick_streaming_tokens")
         quick_tokens = max(0, int(quick_tokens if quick_tokens is not None else self.quick_streaming_tokens))
         accepts_kwargs = any(param.kind == Parameter.VAR_KEYWORD for param in infer_params.values())
         if "more_segment_before" in infer_params:
             kwargs["more_segment_before"] = quick_tokens
         elif "quick_streaming_tokens" in infer_params or accepts_kwargs:
             kwargs["quick_streaming_tokens"] = quick_tokens
-        with self._segment_lock:
+        return kwargs
+
+    def _infer_segments(
+        self, engine: Any, text: str, prompt_audio: str, config: dict[str, Any]
+    ) -> Generator[Any, None, None]:
+        infer = getattr(engine, "infer", None)
+        kwargs = self._infer_kwargs(infer, config, stream_return=True)
+        with self._inference_lock:
             yield from infer(str(Path(prompt_audio)), text, None, **kwargs)
+
+    def synthesize_pcm(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        config: dict[str, Any] | None = None,
+    ) -> bytes:
+        """Synthesize the complete native waveform for a file response."""
+        if not text.strip():
+            return b""
+        config = dict(config or {})
+        prompt_audio = str(config.get("prompt_audio") or "").strip() or self._resolve_voice_prompt(voice)
+        self._validate_inputs(prompt_audio)
+        infer = getattr(self._load_engine(), "infer", None)
+        kwargs = self._infer_kwargs(infer, config, stream_return=False)
+        with self._inference_lock:
+            result = infer(str(Path(prompt_audio)), text, None, **kwargs)
+        if result is None:
+            return b""
+        if not isinstance(result, tuple) or len(result) != 2:
+            raise RuntimeError("IndexTTS did not return a sample rate and waveform.")
+        sample_rate, waveform = result
+        sample_rate = int(sample_rate)
+        if sample_rate <= 0:
+            raise RuntimeError("IndexTTS returned an invalid waveform sample rate.")
+        pcm = _tensor_to_i16_pcm(waveform, already_scaled=True)
+        pcm = _resample_linear(pcm, sample_rate, self.sample_rate)
+        return pcm.astype("<i2", copy=False).tobytes()
 
     async def synthesize_pcm_stream(
         self,
@@ -675,29 +712,30 @@ class IndexTTSStreamingRuntime:
                 emitted_chunks = 0
                 emitted_bytes = 0
                 emitted_windows = 0
-                for pcm in self._iter_token_window_pcm(
-                    engine,
-                    text,
-                    prompt_audio=prompt_audio,
-                    max_text_tokens_per_segment=max(1, max_tokens),
-                    quick_streaming_tokens=max(0, quick_tokens),
-                    interval_silence_ms=max(0, silence_ms),
-                    token_window_size=window_size,
-                    token_window_hop=window_hop,
-                    token_window_context=context_tokens,
-                    token_window_overlap_ms=overlap_ms,
-                    generation_config=gen_config,
-                ):
-                    if pcm.size == 0:
-                        continue
-                    emitted_windows += 1
-                    pcm = _resample_linear(pcm, self.model_sample_rate, self.sample_rate)
-                    for chunk in _split_pcm_bytes(pcm, self.sample_rate, self.chunk_ms):
-                        if first_chunk_ms is None:
-                            first_chunk_ms = (time.perf_counter() - started) * 1000.0
-                        emitted_chunks += 1
-                        emitted_bytes += len(chunk)
-                        out_q.put(chunk)
+                with self._inference_lock:
+                    for pcm in self._iter_token_window_pcm(
+                        engine,
+                        text,
+                        prompt_audio=prompt_audio,
+                        max_text_tokens_per_segment=max(1, max_tokens),
+                        quick_streaming_tokens=max(0, quick_tokens),
+                        interval_silence_ms=max(0, silence_ms),
+                        token_window_size=window_size,
+                        token_window_hop=window_hop,
+                        token_window_context=context_tokens,
+                        token_window_overlap_ms=overlap_ms,
+                        generation_config=gen_config,
+                    ):
+                        if pcm.size == 0:
+                            continue
+                        emitted_windows += 1
+                        pcm = _resample_linear(pcm, self.model_sample_rate, self.sample_rate)
+                        for chunk in _split_pcm_bytes(pcm, self.sample_rate, self.chunk_ms):
+                            if first_chunk_ms is None:
+                                first_chunk_ms = (time.perf_counter() - started) * 1000.0
+                            emitted_chunks += 1
+                            emitted_bytes += len(chunk)
+                            out_q.put(chunk)
                 total_ms = (time.perf_counter() - started) * 1000.0
                 log.info(
                     "IndexTTS token-window stream finished | first_chunk_ms=%s total_ms=%.1f windows=%d chunks=%d bytes=%d window=%d hop=%d overlap_ms=%d",

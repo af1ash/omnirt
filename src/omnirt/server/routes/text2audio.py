@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
+import logging
 import time
 from typing import Any, Literal
 import wave
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 from omnirt.server.schemas import Text2AudioSynthesizeRequest, Text2AudioWarmupRequest
 
 router = APIRouter()
+log = logging.getLogger(__name__)
 
 
 class IndexTTSSynthesizeRequest(BaseModel):
@@ -22,6 +25,7 @@ class IndexTTSSynthesizeRequest(BaseModel):
     model: str | None = None
     lang: str | None = None
     audio_format: Literal["pcm_s16le", "wav"] = "pcm_s16le"
+    stream: bool = Field(default=True, validation_alias=AliasChoices("stream", "streaming"))
     max_text_tokens_per_segment: int | None = None
     quick_streaming_tokens: int | None = None
     interval_silence_ms: int | None = None
@@ -116,7 +120,7 @@ def _models_payload(request: Request) -> dict[str, object]:
         },
         "output_contract": {
             "stream": "audio/L16 pcm_s16le chunks by default",
-            "artifact": "audio/wav when audio_format=wav",
+            "artifact": "audio/wav when audio_format=wav or stream=false",
         },
     }
 
@@ -190,7 +194,7 @@ async def _synthesize_response(
     *,
     voice: str | None,
     config: dict[str, Any],
-    audio_format: str,
+    stream_pcm: bool,
     headers: dict[str, str] | None = None,
 ) -> Response:
     async def stream():
@@ -203,16 +207,24 @@ async def _synthesize_response(
 
     sample_rate = int(getattr(runtime, "sample_rate", 16000) or 16000)
     response_headers = {**(headers or {}), "x-audio-sample-rate": str(sample_rate)}
-    if audio_format == "pcm_s16le":
+    if stream_pcm:
         return StreamingResponse(stream(), media_type=f"audio/L16; rate={sample_rate}; channels=1", headers=response_headers)
+
+    try:
+        pcm = await asyncio.to_thread(runtime.synthesize_pcm, text, voice=voice, config=config)
+    except Exception as exc:
+        log.exception("IndexTTS file synthesis failed")
+        raise HTTPException(status_code=502, detail="IndexTTS file synthesis failed.") from exc
+    if not pcm:
+        raise HTTPException(status_code=502, detail="IndexTTS returned no audio samples.")
+    if len(pcm) % 2:
+        raise HTTPException(status_code=502, detail="IndexTTS returned an incomplete PCM sample.")
 
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wav:
         wav.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
-        async for chunk in stream():
-            wav.writeframesraw(chunk)
-        if not wav.tell():
-            raise HTTPException(status_code=502, detail="IndexTTS returned no audio samples.")
+        wav.writeframes(pcm)
+    response_headers["content-disposition"] = 'attachment; filename="speech.wav"'
     return Response(buffer.getvalue(), media_type="audio/wav", headers=response_headers)
 
 
@@ -236,7 +248,7 @@ async def synthesize_text2audio(payload: Text2AudioSynthesizeRequest, request: R
             **({"reference_text": payload.reference_text} if payload.reference_text else {}),
             **({"prompt_audio": payload.prompt_audio} if payload.prompt_audio else {}),
         },
-        audio_format=payload.audio_format,
+        stream_pcm=payload.stream and payload.audio_format == "pcm_s16le",
         headers={"x-omnirt-adapter-schema": "text2audio.service.v1", "x-omnirt-model": payload.model},
     )
 
@@ -251,5 +263,9 @@ async def synthesize_indextts(payload: IndexTTSSynthesizeRequest, request: Reque
         raise HTTPException(status_code=400, detail="text is required")
 
     return await _synthesize_response(
-        runtime, text, voice=payload.voice, config=payload.runtime_config(), audio_format=payload.audio_format
+        runtime,
+        text,
+        voice=payload.voice,
+        config=payload.runtime_config(),
+        stream_pcm=payload.stream and payload.audio_format == "pcm_s16le",
     )

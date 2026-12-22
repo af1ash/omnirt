@@ -321,7 +321,7 @@ omnirt serve-text2audio --host 127.0.0.1 --port 9012
 
 2.5 使用模型原生的分段流式推理。带 `streaming_mode: token_window` 的现有客户端请求也按分段模式执行。默认语言是 `ZH`，通用路由可用 `config.lang` 覆盖，兼容路由 `/v1/text2audio/indextts` 使用顶层 `lang`。支持 BF16 的设备可设置 `OMNIRT_INDEXTTS_USE_BF16=1`。需要通过 `use_emo_text` 控制情绪时，设置 `OMNIRT_INDEXTTS_USE_QWEN_EMO=1` 并准备 QwenEmotion 权重。
 
-两个路由均可显式传 `audio_format: wav`，等待整段生成后返回可直接播放的 WAV。实时客户端继续使用默认的 `pcm_s16le` 流。
+两个路由均可传 `audio_format: wav` 或 `stream: false`。服务调用模型的完整波形推理，按模型返回的采样率转换后，以 `audio/wav` 返回文件。兼容路由也接受 `streaming: false`。实时客户端默认收到 `pcm_s16le` 流。
 
 ```bash
 curl -fsS http://127.0.0.1:9012/v1/text2audio/stream \
