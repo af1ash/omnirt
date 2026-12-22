@@ -330,6 +330,12 @@ curl -fsS http://127.0.0.1:9012/v1/text2audio/stream \
   -o speech.wav
 ```
 
+### LiveTalk offline narration parameters
+
+The same `/v1/text2audio/indextts` endpoint accepts the LiveTalk `/audio/create` fields `message`, `model_name`, `voice_id`, `emo_prompt_id`, `emo_alpha`, `language`, and `duration_factor`. Send `?outformat=raw` for a synchronous WAV response. Match `model_name` to the loaded version. Use `indextts2_5` for IndexTTS-2.5.
+
+Set `OMNIRT_LIVETALK_SQLITE_PATH` to the LiveTalk asset catalog. Set `OMNIRT_LIVETALK_MEDIA_ROOT` to the media directory containing the reference files, which defaults to the directory containing the catalog. OmniRT looks up voice and emotion IDs using a read-only connection. Configure `OPENTALKING_LIVETALK_TTS_URL` to use the endpoint for offline narration in OpenTalking.
+
 ## Deployment Notes
 
 ### CosyVoice on 146

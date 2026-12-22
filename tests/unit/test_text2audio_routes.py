@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 import struct
 import wave
+from uuid import UUID
 
 import numpy as np
 import pytest
@@ -71,6 +73,54 @@ def test_indextts_file_routes_encode_the_complete_model_waveform(monkeypatch, tm
         wav.setpos(1599)
         assert wav.readframes(1) == struct.pack("<h", -1000)
     assert client.post(url, json={**payload, "text": "empty"}).status_code == 502
+
+
+def test_indextts_accepts_livetalk_audio_create_params(monkeypatch, tmp_path) -> None:
+    from omnirt.models.indextts.runtime import IndexTTSStreamingRuntime
+    from omnirt.server.text2audio_app import create_text2audio_app
+
+    voice_id = UUID("00000000-0000-0000-0000-000000000011")
+    emotion_id = UUID("00000000-0000-0000-0000-000000000012")
+    database = tmp_path / "db.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE digital_human_voice (id TEXT, status INTEGER, material_type TEXT, wav_file TEXT)")
+        connection.executemany("INSERT INTO digital_human_voice VALUES (?, ?, ?, ?)", [
+            (voice_id.hex, 1, "timbre", "timbre.wav"),
+            (emotion_id.hex, 1, "emotion", "emotion.wav"),
+        ])
+    for name in ("timbre.wav", "emotion.wav", "config.yaml", "codec.pth"):
+        (tmp_path / name).touch()
+    monkeypatch.setenv("OMNIRT_LIVETALK_SQLITE_PATH", str(database))
+    monkeypatch.delenv("OMNIRT_LIVETALK_MEDIA_ROOT", raising=False)
+    runtime = IndexTTSStreamingRuntime(
+        model="IndexTeam/IndexTTS-2.5", model_dir=str(tmp_path), cfg_path=str(tmp_path / "config.yaml"),
+    )
+
+    class FakeIndexTTS25:
+        def infer(self, prompt, text, output_path, *, lang, duration_factor, emo_audio_prompt, emo_alpha, stream_return, **kwargs):
+            assert prompt == str(tmp_path / "timbre.wav")
+            assert emo_audio_prompt == str(tmp_path / "emotion.wav")
+            assert (text, lang, duration_factor, emo_alpha, stream_return) == ("Hola", "ES", 0.75, 0.0, False)
+            assert output_path is None
+            return 16000, np.arange(32, dtype=np.int16)
+
+    runtime._engine = FakeIndexTTS25()
+    app = create_text2audio_app()
+    app.state.indextts_runtime = runtime
+    client = TestClient(app)
+    path = "/v1/text2audio/indextts"
+    payload = {
+        "message": " Hola ", "model_name": "indextts2_5", "voice_id": str(voice_id),
+        "emo_prompt_id": str(emotion_id), "emo_alpha": 0.0, "language": "es", "duration_factor": 0.75,
+    }
+    response = client.post(path, params={"outformat": "raw", "async_": "false"}, json=payload)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "audio/wav"
+    with wave.open(io.BytesIO(response.content), "rb") as wav:
+        assert wav.getnframes() == 32
+    assert client.post(path, json={**payload, "voice_id": str(emotion_id)}).status_code == 404
+    assert client.post(path, json={**payload, "duration_factor": 10}).status_code == 422
+    assert client.post(path, json={**payload, "model_name": "indextts2"}).status_code == 400
 
 
 def test_text2audio_indextts_streams_l16_chunks(monkeypatch) -> None:

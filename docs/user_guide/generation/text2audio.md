@@ -330,6 +330,12 @@ curl -fsS http://127.0.0.1:9012/v1/text2audio/stream \
   -o speech.wav
 ```
 
+### LiveTalk 离线配音参数
+
+同一个 `/v1/text2audio/indextts` 端点接受 LiveTalk `/audio/create` 的 `message`、`model_name`、`voice_id`、`emo_prompt_id`、`emo_alpha`、`language` 和 `duration_factor`。配音请求可带 `?outformat=raw`，同步返回 WAV。`model_name` 需与服务加载的版本相符，IndexTTS-2.5 可使用 `indextts2_5`。
+
+在 OmniRT 进程配置 `OMNIRT_LIVETALK_SQLITE_PATH` 指向 LiveTalk 的 SQLite 素材库。`OMNIRT_LIVETALK_MEDIA_ROOT` 指向参考音频所在的媒体根目录，默认取 SQLite 文件的父目录。服务以只读方式查询音色和情绪素材。OpenTalking 的离线配音可将 `OPENTALKING_LIVETALK_TTS_URL` 指向此端点。
+
 ## 部署建议
 
 ### CosyVoice on 146

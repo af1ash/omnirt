@@ -612,6 +612,8 @@ class IndexTTSStreamingRuntime:
         }
         if self.model_version == "2.5":
             kwargs["lang"] = str(config.get("lang") or self.lang).strip().upper() or self.lang
+            if config.get("duration_factor") is not None:
+                kwargs["duration_factor"] = config["duration_factor"]
         if not stream_return:
             return kwargs
 

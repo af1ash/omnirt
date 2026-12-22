@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import sqlite3
 import time
 from typing import Any, Literal
 import wave
@@ -13,17 +14,28 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import AliasChoices, BaseModel, Field
 
+from omnirt.models.indextts.voice_catalog import resolve_livetalk_prompt
 from omnirt.server.schemas import Text2AudioSynthesizeRequest, Text2AudioWarmupRequest
 
 router = APIRouter()
 log = logging.getLogger(__name__)
+_INDEXTTS_MODEL_VERSIONS = {
+    "indextts2": "2",
+    "indextts-2": "2",
+    "indextts2_5": "2.5",
+    "indextts-2.5": "2.5",
+}
 
 
 class IndexTTSSynthesizeRequest(BaseModel):
     text: str = Field(default="")
+    message: str | None = None
     voice: str | None = None
+    voice_id: str | None = None
     model: str | None = None
-    lang: str | None = None
+    model_name: str | None = None
+    lang: str | None = Field(default=None, validation_alias=AliasChoices("lang", "language"))
+    duration_factor: float | None = Field(default=None, ge=0.5, le=2.0)
     audio_format: Literal["pcm_s16le", "wav"] = "pcm_s16le"
     stream: bool = Field(default=True, validation_alias=AliasChoices("stream", "streaming"))
     max_text_tokens_per_segment: int | None = None
@@ -41,7 +53,8 @@ class IndexTTSSynthesizeRequest(BaseModel):
     token_window_hop: int | None = None
     token_window_context: int | None = None
     token_window_overlap_ms: int | None = None
-    emo_alpha: float | None = None
+    emo_alpha: float | None = Field(default=None, ge=0, le=1)
+    emo_prompt_id: str | None = None
     emo_vector: list[float] | None = None
     use_emo_text: bool | None = None
     emo_text: str | None = None
@@ -53,6 +66,7 @@ class IndexTTSSynthesizeRequest(BaseModel):
         for key in (
             "model",
             "lang",
+            "duration_factor",
             "max_text_tokens_per_segment",
             "quick_streaming_tokens",
             "interval_silence_ms",
@@ -254,18 +268,53 @@ async def synthesize_text2audio(payload: Text2AudioSynthesizeRequest, request: R
 
 
 @router.post("/v1/text2audio/indextts")
-async def synthesize_indextts(payload: IndexTTSSynthesizeRequest, request: Request) -> Response:
+async def synthesize_indextts(
+    payload: IndexTTSSynthesizeRequest,
+    request: Request,
+    outformat: Literal["raw"] | None = None,
+    async_: bool = False,
+    callback: str = "",
+) -> Response:
     runtime = _runtime(request)
     if runtime is None:
         raise HTTPException(status_code=503, detail="IndexTTS runtime is disabled.")
-    text = payload.text.strip()
+    if async_ or callback:
+        raise HTTPException(status_code=400, detail="This endpoint supports synchronous audio creation only.")
+    text = payload.text.strip() or (payload.message or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="text is required")
+
+    model_name = (payload.model_name or "").strip().rsplit("/", 1)[-1].lower()
+    version = getattr(runtime, "model_version", None)
+    requested_version = _INDEXTTS_MODEL_VERSIONS.get(model_name)
+    if model_name not in {"", "indextts"} and (requested_version is None or requested_version != version):
+        raise HTTPException(status_code=400, detail=f"The service cannot synthesize with model_name={payload.model_name!r}.")
+    if payload.duration_factor not in (None, 1.0) and version == "2":
+        raise HTTPException(status_code=400, detail="duration_factor requires IndexTTS-2.5.")
+
+    config = payload.runtime_config()
+    livetalk_request = payload.message is not None or payload.voice_id is not None or payload.emo_prompt_id is not None
+    if livetalk_request:
+        config.setdefault("lang", "zh")
+    try:
+        for voice_id, material_type, key in (
+            (payload.voice_id, "timbre", "prompt_audio"),
+            (payload.emo_prompt_id, "emotion", "emo_audio_prompt"),
+        ):
+            if voice_id and voice_id.strip():
+                config[key] = await asyncio.to_thread(resolve_livetalk_prompt, voice_id.strip(), material_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="voice_id and emo_prompt_id must be LiveTalk UUIDs.") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        log.exception("LiveTalk voice catalog is unavailable")
+        raise HTTPException(status_code=503, detail="LiveTalk voice catalog is unavailable.") from exc
 
     return await _synthesize_response(
         runtime,
         text,
         voice=payload.voice,
-        config=payload.runtime_config(),
-        stream_pcm=payload.stream and payload.audio_format == "pcm_s16le",
+        config=config,
+        stream_pcm=not (livetalk_request or outformat or not payload.stream or payload.audio_format == "wav"),
     )
