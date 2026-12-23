@@ -37,6 +37,16 @@ omnirt serve \
 | `--otlp-endpoint` | enable OTLP/HTTP trace export |
 | `--remote-worker` | register a remote gRPC worker |
 
+## Request logs
+
+HTTP request logs are written as JSON Lines to the path set by `OMNIRT_LOG_PATH`, which defaults to `omnirt.log` in the server's working directory. The `request.received` event records the method, path, query parameters, and content type. When the application reads a complete JSON body, `request.body` records it before processing. Both events carry the same `data.request_id`.
+
+Fields such as API keys, tokens, and passwords are redacted. File uploads record request metadata. JSON bodies larger than 64 KiB record `body_state=size_limit`. The standalone `omnirt serve-text2audio` uses the same logging.
+
+```bash
+tail -f "${OMNIRT_LOG_PATH:-omnirt.log}"
+```
+
 ## Route overview
 
 | Method | Path | Purpose |

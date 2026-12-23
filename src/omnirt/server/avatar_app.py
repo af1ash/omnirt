@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi import FastAPI
 
 from omnirt.server.realtime_avatar import FakeRealtimeAvatarRuntime, RealtimeAvatarService
+from omnirt.server.request_logging import RequestLoggingMiddleware
 from omnirt.server.routes.avatar import router as avatar_router
 
 
@@ -71,6 +72,7 @@ def _validate_quicktalk_startup_preload_path(config: dict[str, object], allowed_
 
 def create_avatar_app(*, default_backend: str = "auto") -> FastAPI:
     app = FastAPI(title="OmniRT Avatar", version="1.0.0")
+    app.add_middleware(RequestLoggingMiddleware)
     runtime = FakeRealtimeAvatarRuntime()
     feathertalk_enabled = _runtime_enabled("OMNIRT_FEATHERTALK_RUNTIME")
     wav2lip_enabled = _runtime_enabled("OMNIRT_WAV2LIP_RUNTIME")

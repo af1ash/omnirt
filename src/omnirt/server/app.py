@@ -12,6 +12,7 @@ from omnirt.engine.redis_store import RedisJobStore
 from omnirt.server.auth import ApiKeyMiddleware, load_api_keys
 from omnirt.server.model_aliases import load_model_aliases
 from omnirt.server.realtime_avatar import FlashTalkResidentRealtimeRuntime, FakeRealtimeAvatarRuntime, RealtimeAvatarService
+from omnirt.server.request_logging import RequestLoggingMiddleware
 from omnirt.server.routes.audio2video import router as audio2video_router
 from omnirt.server.routes.avatar import router as avatar_router
 from omnirt.server.routes.generate import router as generate_router
@@ -211,6 +212,7 @@ def create_app(
     )
     app.state.indextts_runtime = create_indextts_runtime_from_env() if _runtime_enabled("OMNIRT_INDEXTTS_RUNTIME") else None
     app.add_middleware(ApiKeyMiddleware, api_keys=load_api_keys(api_key_file))
+    app.add_middleware(RequestLoggingMiddleware)
     app.include_router(health_router)
     app.include_router(generate_router)
     app.include_router(jobs_router)

@@ -37,6 +37,16 @@ omnirt serve \
 | `--otlp-endpoint` | 启用 OTLP/HTTP trace 导出 |
 | `--remote-worker` | 注册远程 gRPC worker |
 
+## 请求日志
+
+HTTP 请求写入 `OMNIRT_LOG_PATH` 指定的 JSON Lines 日志文件，默认是服务启动目录下的 `omnirt.log`。`request.received` 记录方法、路径、查询参数和报文类型。应用读取到完整的 JSON 请求体时，`request.body` 会在处理前记录其内容。用相同的 `data.request_id` 关联这两条日志。
+
+日志会遮蔽 API Key、Token 和密码等字段。文件上传仅记录请求信息，超过 64 KiB 的 JSON 请求体记录 `body_state=size_limit`。独立的 `omnirt serve-text2audio` 也使用同一套日志。
+
+```bash
+tail -f "${OMNIRT_LOG_PATH:-omnirt.log}"
+```
+
 ## 路由总览
 
 | Method | Path | 用途 |

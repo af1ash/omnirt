@@ -9,6 +9,7 @@ from typing import AsyncIterator
 
 from fastapi import FastAPI
 
+from omnirt.server.request_logging import RequestLoggingMiddleware
 from omnirt.server.routes.text2audio import router as text2audio_router
 
 log = logging.getLogger(__name__)
@@ -56,6 +57,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 def create_text2audio_app() -> FastAPI:
     app = FastAPI(title="OmniRT Text2Audio", version="1.0.0", lifespan=_lifespan)
+    app.add_middleware(RequestLoggingMiddleware)
     app.state.indextts_runtime = create_indextts_runtime_from_env() if _runtime_enabled("OMNIRT_INDEXTTS_RUNTIME") else None
 
     @app.get("/healthz")

@@ -17,6 +17,9 @@ class JsonFormatter(logging.Formatter):
             value = getattr(record, key, None)
             if value is not None:
                 data[key] = value
+        for key in ("request_id", "method", "path", "query", "content_type", "content_length", "body", "body_state"):
+            if hasattr(record, key):
+                data[key] = getattr(record, key)
 
         payload: Dict[str, Any] = {
             "ts": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
