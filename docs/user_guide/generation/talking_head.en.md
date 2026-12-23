@@ -130,9 +130,10 @@ curl -fsS 'http://127.0.0.1:9000/v1/audio2video/latentsync/stream?video_id=<id>'
 
 - `vformat` accepts `mp4`, `mkv`, and `mov` and defaults to `mp4`. The output frame rate can be 24, 25, 30, or 50 fps. It defaults to 25 fps and can also be set in `timeline.fps`.
 - `timeline` accepts a version 1 JSON string or object and controls motion tracks, trims, speed, and canvas size. It takes precedence over `vscript`. With `vscript` alone, OmniRT schedules motions using `id`, `startTime`, `duration`, and optional `scale_duration`.
-- The render uses the mixed audio referenced by `audio_id`. Gaps sample active static footage in both directions, returning to the first pose. The avatar source video fills gaps when no static footage is available. LatentSync receives a 25 fps template, and the export converts it to the requested frame rate. The exported video is opaque.
+- The template duration is the longer of the mixed audio referenced by `audio_id` and the scheduled motions. A short audio track is padded with silence. A short video is extended with static footage or the avatar source video. If neither is available, the audio tail holds the last rendered frame. The template runs at 25 fps and rounds up to a whole frame.
+- The template uses the requested `vformat`, and the model export uses the requested output frame rate. For assets with an alpha channel, use MKV with FFV1 or MOV with ProRes 4444. MP4 uses H.264 and drops the alpha channel. The template retains alpha before inference. The model's output codec determines whether the finished render retains it.
 
-You can also call `omnirt.media.timeline.render_timeline` directly with resolved video paths, motion clips and optional mixed audio. PyAV writes H.264 to MP4, FFV1 to MKV or ProRes 422 HQ to MOV. If you omit `vformat` in the Python API, it uses the output file extension.
+You can also call `omnirt.media.timeline.render_timeline` directly with resolved video paths, motion clips and optional mixed audio. PyAV writes H.264 to MP4, FFV1 to MKV or ProRes 422 HQ to MOV. If you omit `vformat` in the Python API, it uses the output file extension. With mixed audio, the renderer uses the later of the audio and motion endpoints. With no audio, the renderer uses the timeline duration and clip endpoints.
 
 ## Realtime WebSocket Integration
 

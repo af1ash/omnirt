@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import dataclass
+from fractions import Fraction
 import heapq
-from itertools import cycle, islice
+from itertools import cycle, islice, repeat
 import math
 from pathlib import Path
 from typing import Iterable, Iterator, Mapping
@@ -15,7 +16,7 @@ import numpy as np
 
 from omnirt.media._av import pyav
 from omnirt.media.audio import audio_duration
-from omnirt.media.video import write_video
+from omnirt.media.video import decode_video_frames, frame_has_alpha, write_video
 
 
 @dataclass(frozen=True)
@@ -72,13 +73,11 @@ def _video_stream(container, path: Path):
     return container.streams.video[0]
 
 
-def _motion_frames(source, stream, clip: MotionClip, start: int, stop: int, fps: int):
-    decoded = iter(source.decode(stream))
+def _motion_frames(decoded, path: Path, source_fps, clip: MotionClip, start: int, stop: int, fps: int):
     current = next(decoded, None)
     if current is None:
-        raise ValueError(f"Video source has no decoded frames: {Path(source.name).name}")
+        raise ValueError(f"Video source has no decoded frames: {path.name}")
     origin = current.time or 0
-    source_fps = stream.average_rate or stream.guessed_rate or fps
 
     def remaining():
         for index, frame in enumerate(decoded, start=1):
@@ -97,13 +96,12 @@ def _motion_frames(source, stream, clip: MotionClip, start: int, stop: int, fps:
         yield current
 
 
-def _gap_frames(source, stream, count: int, fps: int):
-    source_fps = stream.average_rate or stream.guessed_rate or fps
+def _gap_frames(decoded, path: Path, source_fps, count: int, fps: int):
     # LiveTalk's static spans advance from both ends, returning to their first pose.
     peak = int((count - 1) // 2 * source_fps / fps)
-    frames = list(islice(source.decode(stream), peak + 1))
+    frames = list(islice(decoded, peak + 1))
     if not frames:
-        raise ValueError(f"Video source has no decoded frames: {Path(source.name).name}")
+        raise ValueError(f"Video source has no decoded frames: {path.name}")
     period = max(1, 2 * (len(frames) - 1))
     for index in range(count):
         distance = min(index, count - 1 - index)
@@ -111,7 +109,7 @@ def _gap_frames(source, stream, count: int, fps: int):
         yield frames[min(offset, period - offset)]
 
 
-def _fit_canvas(av, frame, resolution: tuple[int, int], sample_aspect_ratio):
+def _fit_canvas(av, frame, resolution: tuple[int, int], sample_aspect_ratio, *, preserve_alpha: bool):
     width, height = resolution
     turns = frame.rotation // 90 if frame.rotation % 90 == 0 else 0
     swap_axes = turns % 2 != 0
@@ -121,16 +119,17 @@ def _fit_canvas(av, frame, resolution: tuple[int, int], sample_aspect_ratio):
     fitted_width = max(2, int(min(width, height * aspect)) // 2 * 2)
     fitted_height = max(2, int(min(height, width / aspect)) // 2 * 2)
     scaled_width, scaled_height = (fitted_height, fitted_width) if swap_axes else (fitted_width, fitted_height)
-    scaled = frame.reformat(width=scaled_width, height=scaled_height, format="rgb24")
+    pixel_format = "rgba" if preserve_alpha else "rgb24"
+    scaled = frame.reformat(width=scaled_width, height=scaled_height, format=pixel_format)
     if not turns and (fitted_width, fitted_height) == resolution:
         return scaled
 
     pixels = np.rot90(scaled.to_ndarray(), k=turns)
-    image = np.zeros((height, width, 3), dtype=np.uint8)
+    image = np.zeros((height, width, pixels.shape[2]), dtype=np.uint8)
     x = (width - fitted_width) // 2
     y = (height - fitted_height) // 2
     image[y:y + fitted_height, x:x + fitted_width] = pixels
-    return av.VideoFrame.from_ndarray(image, format="rgb24")
+    return av.VideoFrame.from_ndarray(image, format=pixel_format)
 
 
 def render_timeline(
@@ -145,8 +144,9 @@ def render_timeline(
     fps: int = 25,
     vformat: str | None = None,
     audio: Path | None = None,
+    mux_audio: bool = True,
 ) -> int:
-    """Schedule and encode resolved motion assets, returning the number of written frames."""
+    """Render to the longer of the driving audio and the scheduled motions."""
     if type(fps) is not int or fps < 1:
         raise ValueError("Timeline frame rate must be a positive integer.")
     clips = tuple(clips)
@@ -165,44 +165,66 @@ def render_timeline(
         if clip.sequence_id not in sequences:
             raise ValueError(f"Timeline has no source media for {clip.sequence_id}.")
     static = tuple(static_sources) or ((fallback,) if fallback is not None else ())
-    end = max(duration, audio_duration(audio) if audio is not None else 0, *(c.start + c.duration for c in clips))
+    motion_end = max((clip.start + clip.duration for clip in clips), default=0)
+    end = max(audio_duration(audio), motion_end) if audio is not None else max(duration, motion_end)
     frame_count = max(1, frame_boundary(end, fps))
 
+    gap_sources = cycle(static)
+    spans = []
+    for start, stop, clip in _spans(clips, fps, frame_count):
+        path = next(gap_sources, None) if clip is None else sequences[clip.sequence_id]
+        if path is None and not (audio is not None and spans and stop == frame_count):
+            raise ValueError(f"Timeline gap at {start / fps:.3f}s requires static or avatar source footage.")
+        spans.append((start, stop, clip, path))
+
     with pyav() as av:
-        if resolution is None:
-            reference = fallback or (static[0] if static else None)
-            if reference is None and clips:
-                reference = sequences[clips[0].sequence_id]
-            if reference is None:
-                raise ValueError("Timeline has no reference video.")
-            with av.open(str(reference)) as source:
-                stream = _video_stream(source, reference)
-                first = next(source.decode(stream), None)
+        reference = fallback or (static[0] if static else spans[0][3])
+        used_paths = dict.fromkeys(path for _, _, _, path in spans if path is not None)
+        paths_to_probe = dict.fromkeys((reference, *used_paths)) if resolution is None else used_paths
+        preserve_alpha = False
+        for path in paths_to_probe:
+            with av.open(str(path)) as source:
+                stream = _video_stream(source, path)
+                with closing(decode_video_frames(av, source, stream)) as decoded:
+                    first = next(decoded, None)
                 if first is None:
-                    raise ValueError(f"Video source has no decoded frames: {reference.name}")
-                width, height = first.width, first.height
-                if first.rotation % 180 == 90:
-                    width, height = height, width
-                resolution = (max(2, width // 2 * 2), max(2, height // 2 * 2))
+                    raise ValueError(f"Video source has no decoded frames: {path.name}")
+                if resolution is None:
+                    width, height = first.width, first.height
+                    if first.rotation % 180 == 90:
+                        width, height = height, width
+                    resolution = (max(2, width // 2 * 2), max(2, height // 2 * 2))
+                if path in used_paths and (frame_has_alpha(first) or stream.metadata.get("alpha_mode") == "1"):
+                    preserve_alpha = True
+            if preserve_alpha:
+                break
 
         def frames():
-            gap_sources = cycle(static)
-            for start, stop, clip in _spans(clips, fps, frame_count):
-                path = next(gap_sources, None) if clip is None else sequences[clip.sequence_id]
+            last_frame = None
+            for start, stop, clip, path in spans:
                 if path is None:
-                    raise ValueError(f"Timeline gap at {start / fps:.3f}s requires static or avatar source footage.")
+                    # With no static source, hold the last pose over the audio tail.
+                    yield from repeat(last_frame, stop - start)
+                    continue
                 with av.open(str(path)) as source:
                     stream = _video_stream(source, path)
-                    samples = (
-                        _gap_frames(source, stream, stop - start, fps)
-                        if clip is None
-                        else _motion_frames(source, stream, clip, start, stop, fps)
-                    )
-                    for frame in samples:
-                        yield _fit_canvas(av, frame, resolution, stream.sample_aspect_ratio)
+                    source_fps = stream.average_rate or stream.guessed_rate or fps
+                    with closing(decode_video_frames(av, source, stream)) as decoded:
+                        samples = (
+                            _gap_frames(decoded, path, source_fps, stop - start, fps)
+                            if clip is None
+                            else _motion_frames(decoded, path, source_fps, clip, start, stop, fps)
+                        )
+                        for frame in samples:
+                            last_frame = _fit_canvas(
+                                av, frame, resolution, stream.sample_aspect_ratio, preserve_alpha=preserve_alpha,
+                            )
+                            yield last_frame
 
         with closing(frames()) as scheduled:
             return write_video(
                 target, scheduled, fps=fps, resolution=resolution,
-                vformat=vformat or target.suffix.lower().lstrip(".") or "mp4", audio=audio,
+                vformat=vformat or target.suffix.lower().lstrip(".") or "mp4",
+                audio=audio if mux_audio else None, preserve_alpha=preserve_alpha,
+                audio_min_duration=Fraction(frame_count, fps),
             )

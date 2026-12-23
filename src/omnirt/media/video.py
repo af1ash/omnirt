@@ -5,6 +5,8 @@ from __future__ import annotations
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from fractions import Fraction
+from itertools import chain
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -27,6 +29,31 @@ VIDEO_FORMATS = {
     "mkv": VideoFormat("matroska", "ffv1", "yuv420p", "video/x-matroska"),
     "mov": VideoFormat("mov", "prores_ks", "yuv422p10le", "video/quicktime", codec_options={"profile": "3"}),
 }
+_ALPHA_VIDEO_FORMATS = {
+    "mkv": VideoFormat("matroska", "ffv1", "bgra", "video/x-matroska"),
+    "mov": VideoFormat(
+        "mov", "prores_ks", "yuva444p10le", "video/quicktime",
+        codec_options={"profile": "4", "alpha_bits": "16"},
+    ),
+}
+
+
+def frame_has_alpha(frame) -> bool:
+    if any(component.is_alpha for component in frame.format.components):
+        return True
+    return frame.format.has_palette and bool((frame.to_ndarray(format="rgba")[:, :, 3] < 255).any())
+
+
+def decode_video_frames(av, container, stream):
+    # FFmpeg's native VP8/VP9 decoders ignore WebM's auxiliary alpha packets.
+    decoder_name = {"vp8": "libvpx", "vp9": "libvpx-vp9"}.get(stream.codec_context.name)
+    if decoder_name and stream.metadata.get("alpha_mode") == "1":
+        decoder = av.CodecContext.create(decoder_name, "r")
+        decoder.extradata = stream.codec_context.extradata
+        for packet in container.demux(stream):
+            yield from decoder.decode(packet)
+    else:
+        yield from container.decode(stream)
 
 
 def write_video(
@@ -37,6 +64,8 @@ def write_video(
     resolution: tuple[int, int],
     vformat: str,
     audio: Path | None = None,
+    preserve_alpha: bool = False,
+    audio_min_duration: Fraction = Fraction(0),
 ) -> int:
     """Encode a frame iterator, with optional audio from a mixed audio or video file."""
     if vformat not in VIDEO_FORMATS:
@@ -47,6 +76,8 @@ def write_video(
     if any(size < 2 or size % 2 for size in resolution):
         raise ValueError("Video dimensions must be positive even numbers.")
     profile = VIDEO_FORMATS[vformat]
+    if preserve_alpha:
+        profile = _ALPHA_VIDEO_FORMATS.get(vformat, profile)
     frame_time_base = 1 / Fraction(fps)
 
     with pyav() as av, TemporaryDirectory(prefix=".render-", dir=target.parent) as work, ExitStack() as stack:
@@ -72,6 +103,7 @@ def write_video(
                 audio_stream.codec_context.time_base = Fraction(1, rate)
                 audio_frames = resample_audio(
                     av, sound, source_stream, rate=rate, layout=layout, sample_format="fltp",
+                    minimum_samples=math.ceil(rate * audio_min_duration),
                 )
         pending = next(audio_frames, None)
 
@@ -137,8 +169,11 @@ def transcode_video(source: Path, target: Path, *, fps: int | None, vformat: str
             raise ValueError(f"Video frame rate is unavailable: {source.name}")
         width, height = stream.width, stream.height
         with closing(_cfr_frames(av, container, stream, rate)) as frames:
+            first = next(frames, None)
+            if first is None:
+                raise ValueError(f"Media has no video frames: {source.name}")
             count = write_video(
-                target, frames, fps=rate, resolution=(width, height), vformat=vformat,
-                audio=source if container.streams.audio else None,
+                target, chain((first,), frames), fps=rate, resolution=(width, height), vformat=vformat,
+                audio=source if container.streams.audio else None, preserve_alpha=frame_has_alpha(first),
             )
         return width, height, count

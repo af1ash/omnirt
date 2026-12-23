@@ -159,7 +159,7 @@ def create_latentsync_video(payload: LiveTalkVideoCreate, request: Request):
             video, audio = prepare_media(
                 Path(work_dir), avatar=assets.avatar, audio=assets.audio,
                 sequences=assets.sequences, static_ids=assets.static_ids, clips=clips,
-                duration=timeline.duration if timeline else 0, resolution=resolution,
+                duration=timeline.duration if timeline else 0, resolution=resolution, vformat=payload.vformat,
             )
         except ValueError as exc:
             raise HTTPException(422, detail=str(exc)) from exc

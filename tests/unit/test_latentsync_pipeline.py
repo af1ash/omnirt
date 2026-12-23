@@ -181,7 +181,8 @@ def test_livetalk_latentsync_http_accepts_timeline_and_downloads_video(
         pytest.skip("FFmpeg and ffprobe are required by the LiveTalk media pipeline")
     _, script = latentsync_request
     script.write_text(
-        """from pathlib import Path
+        """import json
+from pathlib import Path
 import subprocess
 import sys
 import wave
@@ -190,12 +191,24 @@ from imageio_ffmpeg import get_ffmpeg_exe
 args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
 with wave.open(args['--audio_path'], 'rb') as driving:
     assert (driving.getnchannels(), driving.getsampwidth(), driving.getframerate()) == (1, 2, 16000)
-    assert driving.getnframes() >= 16000
+    audio_samples = driving.getnframes()
+    assert audio_samples in (12160, 16000)
+    assert any(driving.readframes(9600))
+    assert driving.readframes(audio_samples - 9600) == bytes(2 * (audio_samples - 9600))
+video_path = Path(args['--video_path'])
+assert video_path.suffix == "." + __FORMAT__
+template = json.loads(subprocess.check_output([
+    "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+    "-show_entries", "stream=codec_name,nb_read_frames", "-of", "json", str(video_path),
+], text=True))["streams"][0]
+assert template == {"codec_name": __CODEC__, "nb_read_frames": str(audio_samples // 640)}
 subprocess.run([
     get_ffmpeg_exe(), '-v', 'error', '-i', args['--video_path'], '-i', args['--audio_path'],
-    '-c:v', 'copy', '-c:a', 'aac', '-shortest', args['--video_out_path'],
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', args['--video_out_path'],
 ], check=True)
-""",
+""".replace("__FORMAT__", repr(vformat)).replace(
+            "__CODEC__", repr({"mp4": "h264", "mkv": "ffv1", "mov": "prores"}[vformat]),
+        ),
         encoding="utf-8",
     )
     root = tmp_path / "shared media"
@@ -252,7 +265,7 @@ subprocess.run([
         response = client.post(route, json={**body, "timeline": json.dumps(timeline), "vscript": vscript})
         assert response.status_code == 200, response.text
         data = response.json()["data"]
-        assert data["duration"] == pytest.approx(1.2, abs=0.08)
+        assert data["duration"] == pytest.approx(0.76, abs=0.04)
         downloaded = client.get(data["video_file"])
         assert downloaded.status_code == 200
         assert downloaded.headers["content-type"] == mime
@@ -264,7 +277,7 @@ subprocess.run([
                 ]),
             })
             assert legacy.status_code == 200, legacy.text
-            assert legacy.json()["data"]["duration"] == pytest.approx(1.0, abs=0.08)
+            assert legacy.json()["data"]["duration"] == pytest.approx(1.0, abs=0.04)
 
     result = tmp_path / f"downloaded.{vformat}"
     result.write_bytes(downloaded.content)
@@ -280,4 +293,3 @@ subprocess.run([
         assert motion[12:20, :].mean() > 200
         assert motion[:4, :].mean() < 20
         assert motion[-4:, :].mean() < 20
-        assert reader.get_data(round(fps))[:, :, 0].mean() < 20
