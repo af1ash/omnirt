@@ -169,11 +169,11 @@ def test_livetalk_latentsync_http_accepts_timeline_and_downloads_video(
     import subprocess
     from uuid import uuid4
 
-    import imageio.v2 as imageio
     from imageio_ffmpeg import get_ffmpeg_exe
 
     testclient = pytest.importorskip("fastapi.testclient")
-    pytest.importorskip("av")
+    av = pytest.importorskip("av")
+    from omnirt.media.video import frame_has_alpha, write_video
     from omnirt.server import create_app
 
     ffprobe = shutil.which("ffprobe")
@@ -199,11 +199,14 @@ video_path = Path(args['--video_path'])
 assert video_path.suffix == "." + __FORMAT__
 template = json.loads(subprocess.check_output([
     "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
-    "-show_entries", "stream=codec_name,nb_read_frames", "-of", "json", str(video_path),
+    "-show_entries", "stream=codec_name,nb_read_frames,pix_fmt", "-of", "json", str(video_path),
 ], text=True))["streams"][0]
-assert template == {"codec_name": __CODEC__, "nb_read_frames": str(audio_samples // 640)}
+assert template["codec_name"] == __CODEC__
+assert template["nb_read_frames"] == str(audio_samples // 640)
+assert ("a" in template["pix_fmt"]) == (__FORMAT__ != "mp4")
 subprocess.run([
     get_ffmpeg_exe(), '-v', 'error', '-i', args['--video_path'], '-i', args['--audio_path'],
+    '-vf', 'drawbox=x=14:y=14:w=4:h=4:color=green:t=fill',
     '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', args['--video_out_path'],
 ], check=True)
 """.replace("__FORMAT__", repr(vformat)).replace(
@@ -214,9 +217,16 @@ subprocess.run([
     root = tmp_path / "shared media"
     root.mkdir()
     save_video_frames(root / "avatar.mp4", np.zeros((5, 16, 16, 3), dtype=np.uint8), fps=25)
-    red = np.zeros((25, 18, 38, 3), dtype=np.uint8)
+    red = np.zeros((25, 18, 38, 4), dtype=np.uint8)
     red[:, :, :, 0] = 255
-    save_video_frames(root / "motion.mp4", red, fps=25)
+    red[:, :, :, 3] = 224
+    red[:10, :, :19, 3] = 64
+    red[10:, :, :19, 3] = 160
+    write_video(
+        root / "motion.mov",
+        (av.VideoFrame.from_ndarray(frame, format="rgba") for frame in red),
+        fps=25, resolution=(38, 18), vformat="mov", preserve_alpha=True,
+    )
     subprocess.run([
         get_ffmpeg_exe(), "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=0.6",
         "-ar", "16000", str(root / "drive.wav"),
@@ -233,7 +243,7 @@ subprocess.run([
         connection.execute("INSERT INTO digital_human_avatar VALUES (?, 'avatar.mp4', 1)", (avatar_id.hex,))
         connection.execute("INSERT INTO digital_human_audio VALUES (?, 'drive.wav', 1)", (str(audio_id),))
         connection.executemany(
-            "INSERT INTO digital_human_framesequence VALUES (?, ?, 'motion.mp4', 1, 0)",
+            "INSERT INTO digital_human_framesequence VALUES (?, ?, 'motion.mov', 1, 0)",
             [(motion_id.hex, avatar_id.hex), (other_motion_id.hex, uuid4().hex)],
         )
     monkeypatch.setenv("OMNIRT_LIVETALK_SQLITE_PATH", str(database))
@@ -287,9 +297,21 @@ subprocess.run([
     assert {stream["codec_type"] for stream in metadata} == {"video", "audio"}
     video = next(stream for stream in metadata if stream["codec_type"] == "video")
     assert (video["width"], video["height"], video["r_frame_rate"]) == (32, 32, f"{fps}/1")
-    with imageio.get_reader(str(result)) as reader:
-        assert reader.get_data(round(0.1 * fps))[:, :, 0].mean() < 20
-        motion = reader.get_data(round(0.5 * fps))[:, :, 0]
-        assert motion[12:20, :].mean() > 200
-        assert motion[:4, :].mean() < 20
-        assert motion[-4:, :].mean() < 20
+    with av.open(str(result)) as exported:
+        frames = list(exported.decode(video=0))
+    assert frame_has_alpha(frames[0]) == (vformat != "mp4")
+    assert frames[round(0.1 * fps)].to_ndarray(format="rgb24")[:, :, 0].mean() < 20
+    motion = frames[round(0.5 * fps)].to_ndarray(format="rgba")
+    assert motion[12:20, :, 0].mean() > 200
+    # The green region comes from the opaque inference result, not from the template.
+    assert motion[16, 16, 1] > 100
+    assert motion[16, 16, 0] < 30
+    assert motion[:4, :, 0].mean() < 20
+    assert motion[-4:, :, 0].mean() < 20
+    if vformat != "mp4":
+        assert int(motion[2, 8, 3]) <= 2
+        # ProRes encoding and RGBA conversion can round intermediate alpha levels.
+        assert int(motion[16, 8, 3]) == pytest.approx(64, abs=4)
+        assert int(motion[16, 24, 3]) == pytest.approx(224, abs=4)
+        later = frames[round(0.7 * fps)].to_ndarray(format="rgba")
+        assert int(later[16, 8, 3]) == pytest.approx(160, abs=4)

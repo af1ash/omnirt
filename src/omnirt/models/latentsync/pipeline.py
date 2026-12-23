@@ -125,7 +125,7 @@ class LatentSyncPipeline(BasePipeline):
     def denoise_loop(
         self, latents: LatentSyncLaunch, conditions: Any, config: dict[str, Any]
     ) -> Artifact:
-        del conditions, config
+        del config
         with TemporaryDirectory(prefix="latentsync-", dir=latents.output_dir) as work_dir:
             work = Path(work_dir)
             rendered = work / "video.mp4"
@@ -159,7 +159,9 @@ class LatentSyncPipeline(BasePipeline):
             if fps is not None or vformat != "mp4":
                 encoded = work / f"encoded.{vformat}"
                 try:
-                    width, height, num_frames = transcode_video(rendered, encoded, fps=fps, vformat=vformat)
+                    width, height, num_frames = transcode_video(
+                        rendered, encoded, fps=fps, vformat=vformat, alpha_source=conditions["video"],
+                    )
                 except (MediaError, ValueError) as exc:
                     raise RuntimeError(f"LatentSync output encoding failed: {exc}") from exc
                 rendered = encoded

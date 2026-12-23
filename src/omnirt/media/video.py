@@ -158,9 +158,24 @@ def _cfr_frames(av, source, stream, fps: int | Fraction):
             break
 
 
-def transcode_video(source: Path, target: Path, *, fps: int | None, vformat: str) -> tuple[int, int, int]:
-    """Encode the model's output, retaining its audio and applying the requested frame rate."""
-    with pyav() as av, av.open(str(source)) as container:
+def _apply_template_alpha(av, frames, first_mask, masks, *, width: int, height: int):
+    # Read the matte as a fourth channel, as in LiveTalk's VideoReader.
+    mask = first_mask.reformat(width=width, height=height, format="rgba").to_ndarray()[:, :, 3]
+    for index, frame in enumerate(frames):
+        if index:
+            following = next(masks, None)
+            if following is not None:
+                mask = following.reformat(width=width, height=height, format="rgba").to_ndarray()[:, :, 3]
+        rgba = frame.to_ndarray(format="rgba")
+        rgba[:, :, 3] = mask
+        yield av.VideoFrame.from_ndarray(rgba, format="rgba")
+
+
+def transcode_video(
+    source: Path, target: Path, *, fps: int | None, vformat: str, alpha_source: Path | None = None,
+) -> tuple[int, int, int]:
+    """Encode the model's output and restore a template matte if its intermediate video is opaque."""
+    with pyav() as av, av.open(str(source)) as container, ExitStack() as stack:
         if not container.streams.video:
             raise ValueError(f"Media has no video stream: {source.name}")
         stream = container.streams.video[0]
@@ -168,12 +183,26 @@ def transcode_video(source: Path, target: Path, *, fps: int | None, vformat: str
         if not rate:
             raise ValueError(f"Video frame rate is unavailable: {source.name}")
         width, height = stream.width, stream.height
-        with closing(_cfr_frames(av, container, stream, rate)) as frames:
-            first = next(frames, None)
-            if first is None:
-                raise ValueError(f"Media has no video frames: {source.name}")
-            count = write_video(
-                target, chain((first,), frames), fps=rate, resolution=(width, height), vformat=vformat,
-                audio=source if container.streams.audio else None, preserve_alpha=frame_has_alpha(first),
-            )
+        frames = stack.enter_context(closing(_cfr_frames(av, container, stream, rate)))
+        first = next(frames, None)
+        if first is None:
+            raise ValueError(f"Media has no video frames: {source.name}")
+
+        output_frames = chain((first,), frames)
+        preserve_alpha = frame_has_alpha(first)
+        if not preserve_alpha and alpha_source is not None and vformat in _ALPHA_VIDEO_FORMATS:
+            template = stack.enter_context(av.open(str(alpha_source)))
+            if template.streams.video:
+                masks = stack.enter_context(closing(_cfr_frames(av, template, template.streams.video[0], rate)))
+                first_mask = next(masks, None)
+                if first_mask is not None and frame_has_alpha(first_mask):
+                    output_frames = _apply_template_alpha(
+                        av, output_frames, first_mask, masks, width=width, height=height,
+                    )
+                    preserve_alpha = True
+
+        count = write_video(
+            target, output_frames, fps=rate, resolution=(width, height), vformat=vformat,
+            audio=source if container.streams.audio else None, preserve_alpha=preserve_alpha,
+        )
         return width, height, count
