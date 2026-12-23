@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 from queue import Empty
 import sqlite3
-from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
 from uuid import UUID
@@ -17,10 +16,13 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, Json, TypeAdapter, field_validator
 
 from omnirt.api import describe_model, validate
-from omnirt.core.types import BackendUnavailableError, GenerateRequest, is_generate_result_like
+from omnirt.core.types import BackendUnavailableError, DependencyUnavailableError, GenerateRequest, is_generate_result_like
 from omnirt.dispatch import TERMINAL_JOB_STATES
+from omnirt.media._av import MediaError
+from omnirt.media.timeline import MotionClip
+from omnirt.media.video import VIDEO_FORMATS
 from omnirt.models.latentsync.livetalk_catalog import load_livetalk_assets
-from omnirt.models.latentsync.media import MotionClip, VIDEO_MIME, prepare_media
+from omnirt.models.latentsync.media import prepare_media
 from omnirt.server.request_config import model_tier_allowed
 
 router = APIRouter(tags=["audio2video"])
@@ -161,11 +163,11 @@ def create_latentsync_video(payload: LiveTalkVideoCreate, request: Request):
             )
         except ValueError as exc:
             raise HTTPException(422, detail=str(exc)) from exc
-        except CalledProcessError as exc:
-            logger.warning("LatentSync input preparation failed: %s", exc.stderr)
+        except MediaError as exc:
+            logger.warning("LatentSync input preparation failed: %s", exc)
             raise HTTPException(422, detail="Unable to decode or compose the LiveTalk media.") from exc
-        except FileNotFoundError as exc:
-            raise HTTPException(503, detail="LatentSync media preparation requires FFmpeg and ffprobe.") from exc
+        except DependencyUnavailableError as exc:
+            raise HTTPException(503, detail=str(exc)) from exc
 
         config = dict(state.default_request_config)
         config.update(output_dir=str(_video_dir()), fps=fps, vformat=payload.vformat)
@@ -198,8 +200,8 @@ def create_latentsync_video(payload: LiveTalkVideoCreate, request: Request):
 @router.get("/v1/audio2video/latentsync/stream")
 def stream_latentsync_video(video_id: UUID):
     root = _video_dir()
-    for extension, mime in VIDEO_MIME.items():
+    for extension, profile in VIDEO_FORMATS.items():
         path = (root / f"latentsync-{video_id.hex}.{extension}").resolve()
         if path.is_relative_to(root) and path.is_file():
-            return FileResponse(path, media_type=mime, filename=f"{video_id}.{extension}")
+            return FileResponse(path, media_type=profile.mime, filename=f"{video_id}.{extension}")
     raise HTTPException(404, detail="Video not found.")

@@ -1,0 +1,144 @@
+"""Encode and mux CFR video using PyAV."""
+
+from __future__ import annotations
+
+from contextlib import ExitStack, closing
+from dataclasses import dataclass, field
+from fractions import Fraction
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from omnirt.media._av import pyav
+from omnirt.media.audio import resample_audio
+
+
+@dataclass(frozen=True)
+class VideoFormat:
+    container: str
+    codec: str
+    pix_fmt: str
+    mime: str
+    codec_options: dict[str, str] = field(default_factory=dict)
+    mux_options: dict[str, str] = field(default_factory=dict)
+
+
+VIDEO_FORMATS = {
+    "mp4": VideoFormat("mp4", "libx264", "yuv420p", "video/mp4", mux_options={"movflags": "+faststart"}),
+    "mkv": VideoFormat("matroska", "ffv1", "yuv420p", "video/x-matroska"),
+    "mov": VideoFormat("mov", "prores_ks", "yuv422p10le", "video/quicktime", codec_options={"profile": "3"}),
+}
+
+
+def write_video(
+    target: Path,
+    frames,
+    *,
+    fps: int | Fraction,
+    resolution: tuple[int, int],
+    vformat: str,
+    audio: Path | None = None,
+) -> int:
+    """Encode a frame iterator, with optional audio from a mixed audio or video file."""
+    if vformat not in VIDEO_FORMATS:
+        raise ValueError(f"Unsupported video format: {vformat!r}.")
+    if fps <= 0:
+        raise ValueError("Video frame rate must be positive.")
+    width, height = resolution
+    if any(size < 2 or size % 2 for size in resolution):
+        raise ValueError("Video dimensions must be positive even numbers.")
+    profile = VIDEO_FORMATS[vformat]
+    frame_time_base = 1 / Fraction(fps)
+
+    with pyav() as av, TemporaryDirectory(prefix=".render-", dir=target.parent) as work, ExitStack() as stack:
+        staged = Path(work) / target.name
+        container = stack.enter_context(av.open(str(staged), "w", format=profile.container, options=profile.mux_options))
+        video = container.add_stream(profile.codec, rate=fps, options=profile.codec_options)
+        video.width = width
+        video.height = height
+        video.pix_fmt = profile.pix_fmt
+        video.codec_context.sample_aspect_ratio = Fraction(1)
+        video.codec_context.time_base = frame_time_base
+
+        audio_stream = None
+        audio_frames = iter(())
+        if audio is not None:
+            sound = stack.enter_context(av.open(str(audio)))
+            if sound.streams.audio:
+                source_stream = sound.streams.audio[0]
+                aac_rates = av.Codec("aac", "w").audio_rates
+                rate = source_stream.rate if source_stream.rate in aac_rates else 48000
+                layout = "mono" if source_stream.channels == 1 else "stereo"
+                audio_stream = container.add_stream("aac", rate=rate, layout=layout)
+                audio_stream.codec_context.time_base = Fraction(1, rate)
+                audio_frames = resample_audio(
+                    av, sound, source_stream, rate=rate, layout=layout, sample_format="fltp",
+                )
+        pending = next(audio_frames, None)
+
+        frame_count = 0
+        for frame_count, frame in enumerate(frames, start=1):
+            frame = frame.reformat(width=width, height=height, format=profile.pix_fmt)
+            frame.pts = frame_count - 1
+            frame.time_base = frame_time_base
+            for packet in video.encode(frame):
+                container.mux(packet)
+            while pending is not None and pending.pts * pending.time_base < frame_count * frame_time_base:
+                for packet in audio_stream.encode(pending):
+                    container.mux(packet)
+                pending = next(audio_frames, None)
+
+        if frame_count == 0:
+            raise ValueError("Video has no frames to encode.")
+        for packet in video.encode():
+            container.mux(packet)
+        if audio_stream is not None:
+            while pending is not None:
+                for packet in audio_stream.encode(pending):
+                    container.mux(packet)
+                pending = next(audio_frames, None)
+            for packet in audio_stream.encode():
+                container.mux(packet)
+        stack.close()
+        staged.replace(target)
+    return frame_count
+
+
+def _cfr_frames(av, source, stream, fps: int | Fraction):
+    graph = av.filter.Graph()
+    input_node = graph.add_buffer(template=stream)
+    fps_node = graph.add("fps", f"fps={fps}")
+    sink = graph.add("buffersink")
+    input_node.link_to(fps_node)
+    fps_node.link_to(sink)
+    graph.configure()
+    for frame in source.decode(stream):
+        graph.push(frame)
+        while True:
+            try:
+                yield graph.pull()
+            except av.error.BlockingIOError:
+                break
+    graph.push(None)
+    while True:
+        try:
+            yield graph.pull()
+        except av.error.EOFError:
+            break
+
+
+def transcode_video(source: Path, target: Path, *, fps: int | None, vformat: str) -> tuple[int, int, int]:
+    """Encode the model's output, retaining its audio and applying the requested frame rate."""
+    with pyav() as av, av.open(str(source)) as container:
+        if not container.streams.video:
+            raise ValueError(f"Media has no video stream: {source.name}")
+        stream = container.streams.video[0]
+        rate = fps or stream.average_rate or stream.guessed_rate
+        if not rate:
+            raise ValueError(f"Video frame rate is unavailable: {source.name}")
+        width, height = stream.width, stream.height
+        with closing(_cfr_frames(av, container, stream, rate)) as frames:
+            count = write_video(
+                target, frames, fps=rate, resolution=(width, height), vformat=vformat,
+                audio=source if container.streams.audio else None,
+            )
+        return width, height, count

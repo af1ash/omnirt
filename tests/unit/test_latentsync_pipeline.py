@@ -173,16 +173,9 @@ def test_livetalk_latentsync_http_accepts_timeline_and_downloads_video(
     from imageio_ffmpeg import get_ffmpeg_exe
 
     testclient = pytest.importorskip("fastapi.testclient")
-    from omnirt.models.latentsync import media
+    pytest.importorskip("av")
     from omnirt.server import create_app
 
-    run_media_command = media._run
-
-    def run_without_force_divisible_by(*command):
-        assert all("force_divisible_by" not in argument for argument in command)
-        return run_media_command(*command)
-
-    monkeypatch.setattr(media, "_run", run_without_force_divisible_by)
     ffprobe = shutil.which("ffprobe")
     if not ffprobe or not shutil.which("ffmpeg"):
         pytest.skip("FFmpeg and ffprobe are required by the LiveTalk media pipeline")
@@ -191,9 +184,13 @@ def test_livetalk_latentsync_http_accepts_timeline_and_downloads_video(
         """from pathlib import Path
 import subprocess
 import sys
+import wave
 from imageio_ffmpeg import get_ffmpeg_exe
 
 args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+with wave.open(args['--audio_path'], 'rb') as driving:
+    assert (driving.getnchannels(), driving.getsampwidth(), driving.getframerate()) == (1, 2, 16000)
+    assert driving.getnframes() >= 16000
 subprocess.run([
     get_ffmpeg_exe(), '-v', 'error', '-i', args['--video_path'], '-i', args['--audio_path'],
     '-c:v', 'copy', '-c:a', 'aac', '-shortest', args['--video_out_path'],

@@ -108,9 +108,10 @@ Python 使用 `audio2video(model="latentsync", video="inputs/template.mp4", audi
 
 `omnirt serve` 提供 `POST /v1/audio2video/latentsync`。它同步接收 OpenTalking 调用 LiveTalk `video/create` 时使用的 JSON 字段，返回 `data.id`、`data.video_file` 和以秒为单位的 `data.duration`。随后可用 `GET /v1/audio2video/latentsync/stream?video_id=<id>` 下载成品。
 
-在上述 LatentSync 配置之外，给 OmniRT 配置 LiveTalk 的 SQLite 和共享素材目录，并确保 `PATH` 中有 `ffmpeg` 与 `ffprobe`。
+在 OmniRT 服务的 Python 环境里安装 `timeline` 扩展依赖以启用 PyAV，并配置 LiveTalk 的 SQLite 和共享素材目录。
 
 ```bash
+pip install -e '.[server,timeline]'
 export OMNIRT_LIVETALK_SQLITE_PATH=/path/to/livetalk/data/db.sqlite3
 export OMNIRT_LIVETALK_MEDIA_ROOT=/path/to/livetalk/data
 export OMNIRT_LATENTSYNC_VIDEO_OUTPUT_DIR=/path/to/omnirt/videos
@@ -129,7 +130,9 @@ curl -fsS 'http://127.0.0.1:9000/v1/audio2video/latentsync/stream?video_id=<id>'
 
 - `vformat` 支持 `mp4`、`mkv` 和 `mov`，默认 `mp4`。输出帧率支持 24、25、30 和 50 fps，默认 25 fps，也可从 `timeline.fps` 读取。
 - `timeline` 支持版本 1 的 JSON 字符串或对象，控制动作轨道、裁剪、变速和画布尺寸。有时间线时优先使用时间线。只传 `vscript` 时，按动作的 `id`、`startTime`、`duration` 和可选的 `scale_duration` 排程。
-- 驱动音轨取自 `audio_id` 指向的已混合音频。视频空档使用该形象的启用静态素材循环填充，无静态素材时使用形象源视频。LatentSync 以 25 fps 模板推理，导出时转换到指定帧率，输出为不带透明通道的视频。
+- 驱动音轨取自 `audio_id` 指向的已混合音频。视频空档使用该形象的启用静态素材往返采样，空档结束时回到起始姿态。无静态素材时使用形象源视频。LatentSync 以 25 fps 模板推理，导出时转换到指定帧率，输出为不带透明通道的视频。
+
+其他模型也可以直接调用 `omnirt.media.timeline.render_timeline`，传入已解析的视频路径、动作片段和可选的混合音频。PyAV 将 MP4 编码为 H.264、MKV 编码为 FFV1、MOV 编码为 ProRes 422 HQ。Python API 省略 `vformat` 时按目标文件后缀选择格式。
 
 ## 实时 WebSocket 接入
 

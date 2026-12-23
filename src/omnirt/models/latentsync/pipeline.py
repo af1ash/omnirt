@@ -15,8 +15,9 @@ from uuid import uuid4
 from omnirt.core.base_pipeline import BasePipeline
 from omnirt.core.registry import ModelCapabilities, register_model
 from omnirt.core.types import Artifact, BackendUnavailableError, DependencyUnavailableError, GenerateRequest
+from omnirt.media._av import MediaError
+from omnirt.media.video import VIDEO_FORMATS, transcode_video
 from omnirt.models.flashtalk.pipeline import probe_video_file
-from omnirt.models.latentsync.media import VIDEO_MIME, encode_output
 
 
 @dataclass(frozen=True)
@@ -115,7 +116,7 @@ class LatentSyncPipeline(BasePipeline):
         if fps is not None and (type(fps) is not int or fps < 1):
             raise ValueError("fps must be a positive integer.")
         vformat = config.get("vformat", "mp4")
-        if not isinstance(vformat, str) or vformat not in VIDEO_MIME:
+        if not isinstance(vformat, str) or vformat not in VIDEO_FORMATS:
             raise ValueError("vformat must be mp4, mkv or mov.")
         output_dir = self.resolve_output_dir(req).resolve()
         config.update(num_inference_steps=steps, guidance_scale=guidance, seed=seed, output_dir=str(output_dir))
@@ -158,15 +159,16 @@ class LatentSyncPipeline(BasePipeline):
             if fps is not None or vformat != "mp4":
                 encoded = work / f"encoded.{vformat}"
                 try:
-                    encode_output(rendered, encoded, fps=fps, vformat=vformat)
-                except subprocess.CalledProcessError as exc:
-                    raise RuntimeError(f"LatentSync output encoding failed: {exc.stderr.strip()}") from exc
+                    width, height, num_frames = transcode_video(rendered, encoded, fps=fps, vformat=vformat)
+                except (MediaError, ValueError) as exc:
+                    raise RuntimeError(f"LatentSync output encoding failed: {exc}") from exc
                 rendered = encoded
-            width, height, num_frames = probe_video_file(rendered)
+            else:
+                width, height, num_frames = probe_video_file(rendered)
             output = latents.output_dir / f"latentsync-{uuid4().hex}.{vformat}"
             rendered.replace(output)
         return Artifact(
-            kind="video", path=str(output), mime=VIDEO_MIME[vformat], width=width, height=height, num_frames=num_frames,
+            kind="video", path=str(output), mime=VIDEO_FORMATS[vformat].mime, width=width, height=height, num_frames=num_frames,
         )
 
     def decode(self, latents: Artifact) -> Artifact:

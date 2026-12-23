@@ -122,6 +122,10 @@ fasterliveportrait = [
   "transformers>=4.51",
 ]
 
+timeline = [
+  "av>=14.2",
+]
+
 server = [
   "grpcio>=1.60",
   "protobuf>=5.26",

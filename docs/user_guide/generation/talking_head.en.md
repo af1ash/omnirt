@@ -108,9 +108,10 @@ For Python, build the request with `audio2video(model="latentsync", video="input
 
 `omnirt serve` exposes `POST /v1/audio2video/latentsync`. It accepts the JSON fields OpenTalking sends to LiveTalk's `video/create`, waits for the render, and returns `data.id`, `data.video_file`, and `data.duration` in seconds. Use `GET /v1/audio2video/latentsync/stream?video_id=<id>` to download the finished video.
 
-Set the LatentSync variables above, point OmniRT at the LiveTalk SQLite database and shared media root, and add `ffmpeg` and `ffprobe` to `PATH`.
+Install the `timeline` extra in the OmniRT service environment to enable PyAV. Set the LatentSync variables above and point OmniRT at the LiveTalk SQLite database and shared media root.
 
 ```bash
+pip install -e '.[server,timeline]'
 export OMNIRT_LIVETALK_SQLITE_PATH=/path/to/livetalk/data/db.sqlite3
 export OMNIRT_LIVETALK_MEDIA_ROOT=/path/to/livetalk/data
 export OMNIRT_LATENTSYNC_VIDEO_OUTPUT_DIR=/path/to/omnirt/videos
@@ -129,7 +130,9 @@ curl -fsS 'http://127.0.0.1:9000/v1/audio2video/latentsync/stream?video_id=<id>'
 
 - `vformat` accepts `mp4`, `mkv`, and `mov` and defaults to `mp4`. The output frame rate can be 24, 25, 30, or 50 fps. It defaults to 25 fps and can also be set in `timeline.fps`.
 - `timeline` accepts a version 1 JSON string or object and controls motion tracks, trims, speed, and canvas size. It takes precedence over `vscript`. With `vscript` alone, OmniRT schedules motions using `id`, `startTime`, `duration`, and optional `scale_duration`.
-- The render uses the mixed audio referenced by `audio_id`. Gaps loop active static footage for that avatar, with the avatar source video as a fallback. LatentSync receives a 25 fps template, and the export converts it to the requested frame rate. The exported video is opaque.
+- The render uses the mixed audio referenced by `audio_id`. Gaps sample active static footage in both directions, returning to the first pose. The avatar source video fills gaps when no static footage is available. LatentSync receives a 25 fps template, and the export converts it to the requested frame rate. The exported video is opaque.
+
+You can also call `omnirt.media.timeline.render_timeline` directly with resolved video paths, motion clips and optional mixed audio. PyAV writes H.264 to MP4, FFV1 to MKV or ProRes 422 HQ to MOV. If you omit `vformat` in the Python API, it uses the output file extension.
 
 ## Realtime WebSocket Integration
 
