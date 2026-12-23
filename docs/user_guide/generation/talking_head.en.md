@@ -81,15 +81,55 @@ Given a face portrait plus an audio clip, produce an MP4 where lips, head motion
 export OMNIRT_LATENTSYNC_REPO_PATH=/path/to/LatentSync
 export OMNIRT_LATENTSYNC_PYTHON_EXECUTABLE=.venv/bin/python
 export OMNIRT_LATENTSYNC_UNET_CONFIG=configs/unet/stage2_512.yaml
-export OMNIRT_LATENTSYNC_CHECKPOINT=checkpoints/latentsync_unet.pt
+export OMNIRT_LATENTSYNC_CHECKPOINT=checkpoints/LatentSync-1.6/latentsync_unet.pt
+export OMNIRT_LATENTSYNC_MODEL_DIR=checkpoints
 
 omnirt generate --task audio2video --model latentsync --backend cuda \
   --video inputs/template.mp4 --audio inputs/speech.wav --output-dir outputs
 ```
 
-The three relative paths shown above are defaults and resolve from the LatentSync checkout. For checkouts that accept `--model_dir`, use `OMNIRT_LATENTSYNC_MODEL_DIR` to locate auxiliary weights such as Whisper, the VAE, and the face detector. Set `OMNIRT_LATENTSYNC_TIMEOUT` to specify a per-run timeout in seconds.
+Relative paths resolve from the LatentSync checkout. Match the UNet configuration to the checkpoint version. The example places the 1.6 UNet in a versioned directory. OmniRT defaults to `checkpoints/latentsync_unet.pt` when the checkpoint variable is omitted.
+
+For the local checkout that accepts `--model_dir`, `OMNIRT_LATENTSYNC_MODEL_DIR` points to a directory containing these relative paths.
+
+```text
+checkpoints/
+├── whisper/tiny.pt
+├── stabilityai/sd-vae-ft-mse/
+├── yolo11n-pose.pt
+└── auxiliary/models/buffalo_l/
+```
+
+`stage2_512.yaml` has a `cross_attention_dim` of 384 and uses `whisper/tiny.pt`. Configurations with a `cross_attention_dim` of 768 use `whisper/small.pt`. For HTTP jobs, set the variables in the `omnirt serve` process. `OMNIRT_LATENTSYNC_TIMEOUT` sets the per-run timeout in seconds.
 
 For Python, build the request with `audio2video(model="latentsync", video="inputs/template.mp4", audio="inputs/speech.wav", backend="cuda")`. For HTTP, send `task: audio2video`, `model: latentsync`, `inputs.video`, and `inputs.audio` to `POST /v1/generate`. With `async_run: true`, use the returned `id` to query `GET /v1/jobs/{id}`. The inference process reads both inputs from its filesystem.
+
+### LiveTalk-compatible video API
+
+`omnirt serve` exposes `POST /v1/audio2video/latentsync`. It accepts the JSON fields OpenTalking sends to LiveTalk's `video/create`, waits for the render, and returns `data.id`, `data.video_file`, and `data.duration` in seconds. Use `GET /v1/audio2video/latentsync/stream?video_id=<id>` to download the finished video.
+
+Set the LatentSync variables above, point OmniRT at the LiveTalk SQLite database and shared media root, and add `ffmpeg` and `ffprobe` to `PATH`.
+
+```bash
+export OMNIRT_LIVETALK_SQLITE_PATH=/path/to/livetalk/data/db.sqlite3
+export OMNIRT_LIVETALK_MEDIA_ROOT=/path/to/livetalk/data
+export OMNIRT_LATENTSYNC_VIDEO_OUTPUT_DIR=/path/to/omnirt/videos
+omnirt serve --host 0.0.0.0 --port 9000
+```
+
+`avatar_id` and `audio_id` are UUIDs from existing LiveTalk records. OmniRT reads the database in read-only mode and opens the source files from shared storage. The default output directory is `outputs/latentsync-compat`. If the OmniRT API key is enabled, send it as `X-API-Key` or a Bearer token on both requests.
+
+```bash
+curl -fsS http://127.0.0.1:9000/v1/audio2video/latentsync \
+  -H 'Content-Type: application/json' \
+  -d '{"avatar_id":"<avatar-uuid>","audio_id":"<audio-uuid>","model_name":"latentsync","vformat":"mp4","fps":24}'
+
+curl -fsS 'http://127.0.0.1:9000/v1/audio2video/latentsync/stream?video_id=<id>' -o video.mp4
+```
+
+- `vformat` accepts `mp4`, `mkv`, and `mov` and defaults to `mp4`. The output frame rate can be 24, 25, 30, or 50 fps. It defaults to 25 fps and can also be set in `timeline.fps`.
+- `timeline` accepts a version 1 JSON string or object and controls motion tracks, trims, speed, and canvas size. It takes precedence over `vscript`. With `vscript` alone, OmniRT schedules motions using `id`, `startTime`, `duration`, and optional `scale_duration`.
+- The render uses the mixed audio referenced by `audio_id`. Gaps loop active static footage for that avatar, with the avatar source video as a fallback. LatentSync receives a 25 fps template, and the export converts it to the requested frame rate. The exported video is opaque.
 
 ## Realtime WebSocket Integration
 

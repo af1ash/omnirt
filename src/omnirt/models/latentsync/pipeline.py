@@ -16,6 +16,7 @@ from omnirt.core.base_pipeline import BasePipeline
 from omnirt.core.registry import ModelCapabilities, register_model
 from omnirt.core.types import Artifact, BackendUnavailableError, DependencyUnavailableError, GenerateRequest
 from omnirt.models.flashtalk.pipeline import probe_video_file
+from omnirt.models.latentsync.media import VIDEO_MIME, encode_output
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,7 @@ class LatentSyncLaunch:
     execution_mode="subprocess",
     capabilities=ModelCapabilities(
         required_inputs=("video", "audio"),
-        supported_config=("num_inference_steps", "guidance_scale", "seed", "output_dir"),
+        supported_config=("num_inference_steps", "guidance_scale", "seed", "output_dir", "fps", "vformat"),
         default_config={"num_inference_steps": 20, "guidance_scale": 1.5, "seed": 1247},
         artifact_kind="video",
         chain_role="avatar-render",
@@ -110,6 +111,12 @@ class LatentSyncPipeline(BasePipeline):
         timeout = float(timeout_setting) if timeout_setting else None
         if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("OMNIRT_LATENTSYNC_TIMEOUT must be a positive number of seconds.")
+        fps = config.get("fps")
+        if fps is not None and (type(fps) is not int or fps < 1):
+            raise ValueError("fps must be a positive integer.")
+        vformat = config.get("vformat", "mp4")
+        if not isinstance(vformat, str) or vformat not in VIDEO_MIME:
+            raise ValueError("vformat must be mp4, mkv or mov.")
         output_dir = self.resolve_output_dir(req).resolve()
         config.update(num_inference_steps=steps, guidance_scale=guidance, seed=seed, output_dir=str(output_dir))
         return LatentSyncLaunch(repo_path, command, output_dir, timeout, config)
@@ -146,10 +153,21 @@ class LatentSyncPipeline(BasePipeline):
             if not rendered.is_file() or rendered.stat().st_size == 0:
                 raise RuntimeError("LatentSync inference did not produce an MP4 file.")
 
+            fps = latents.config.get("fps")
+            vformat = latents.config.get("vformat", "mp4")
+            if fps is not None or vformat != "mp4":
+                encoded = work / f"encoded.{vformat}"
+                try:
+                    encode_output(rendered, encoded, fps=fps, vformat=vformat)
+                except subprocess.CalledProcessError as exc:
+                    raise RuntimeError(f"LatentSync output encoding failed: {exc.stderr.strip()}") from exc
+                rendered = encoded
             width, height, num_frames = probe_video_file(rendered)
-            output = latents.output_dir / f"latentsync-{uuid4().hex}.mp4"
+            output = latents.output_dir / f"latentsync-{uuid4().hex}.{vformat}"
             rendered.replace(output)
-        return Artifact(kind="video", path=str(output), mime="video/mp4", width=width, height=height, num_frames=num_frames)
+        return Artifact(
+            kind="video", path=str(output), mime=VIDEO_MIME[vformat], width=width, height=height, num_frames=num_frames,
+        )
 
     def decode(self, latents: Artifact) -> Artifact:
         return latents

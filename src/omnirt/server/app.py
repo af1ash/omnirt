@@ -12,6 +12,7 @@ from omnirt.engine.redis_store import RedisJobStore
 from omnirt.server.auth import ApiKeyMiddleware, load_api_keys
 from omnirt.server.model_aliases import load_model_aliases
 from omnirt.server.realtime_avatar import FlashTalkResidentRealtimeRuntime, FakeRealtimeAvatarRuntime, RealtimeAvatarService
+from omnirt.server.routes.audio2video import router as audio2video_router
 from omnirt.server.routes.avatar import router as avatar_router
 from omnirt.server.routes.generate import router as generate_router
 from omnirt.server.routes.health import router as health_router
@@ -214,6 +215,7 @@ def create_app(
     app.include_router(generate_router)
     app.include_router(jobs_router)
     app.include_router(avatar_router)
+    app.include_router(audio2video_router)
     app.include_router(text2audio_router)
     app.include_router(openai_router)
     return app

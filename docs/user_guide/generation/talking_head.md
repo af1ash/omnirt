@@ -81,15 +81,55 @@
 export OMNIRT_LATENTSYNC_REPO_PATH=/path/to/LatentSync
 export OMNIRT_LATENTSYNC_PYTHON_EXECUTABLE=.venv/bin/python
 export OMNIRT_LATENTSYNC_UNET_CONFIG=configs/unet/stage2_512.yaml
-export OMNIRT_LATENTSYNC_CHECKPOINT=checkpoints/latentsync_unet.pt
+export OMNIRT_LATENTSYNC_CHECKPOINT=checkpoints/LatentSync-1.6/latentsync_unet.pt
+export OMNIRT_LATENTSYNC_MODEL_DIR=checkpoints
 
 omnirt generate --task audio2video --model latentsync --backend cuda \
   --video inputs/template.mp4 --audio inputs/speech.wav --output-dir outputs
 ```
 
-以上三个相对路径也是默认值，基于 LatentSync checkout 解析。使用支持 `--model_dir` 的 checkout 时，可通过 `OMNIRT_LATENTSYNC_MODEL_DIR` 指定 Whisper、VAE 和人脸检测等辅助权重所在的目录。`OMNIRT_LATENTSYNC_TIMEOUT` 可设置每次推理的超时秒数。
+相对路径基于 LatentSync checkout 解析。UNet 配置和 checkpoint 要用同一版本。上例将 1.6 UNet 放在版本子目录，OmniRT 的 checkpoint 默认路径是 `checkpoints/latentsync_unet.pt`。
+
+使用支持 `--model_dir` 的本地 checkout 时，`OMNIRT_LATENTSYNC_MODEL_DIR` 指向辅助权重目录，目录布局如下。
+
+```text
+checkpoints/
+├── whisper/tiny.pt
+├── stabilityai/sd-vae-ft-mse/
+├── yolo11n-pose.pt
+└── auxiliary/models/buffalo_l/
+```
+
+`stage2_512.yaml` 的 `cross_attention_dim` 为 384，对应 `whisper/tiny.pt`。`cross_attention_dim` 为 768 的配置使用 `whisper/small.pt`。若用 HTTP 提交任务，把这些变量配置到 `omnirt serve` 进程。`OMNIRT_LATENTSYNC_TIMEOUT` 可设置每次推理的超时秒数。
 
 Python 使用 `audio2video(model="latentsync", video="inputs/template.mp4", audio="inputs/speech.wav", backend="cuda")` 构造请求。HTTP 使用 `POST /v1/generate`，传入 `task: audio2video`、`model: latentsync` 和 `inputs.video`、`inputs.audio`。设置 `async_run: true` 后用返回的 `id` 查询 `GET /v1/jobs/{id}`。素材路径由运行推理的进程读取。
+
+### LiveTalk 视频接口兼容
+
+`omnirt serve` 提供 `POST /v1/audio2video/latentsync`。它同步接收 OpenTalking 调用 LiveTalk `video/create` 时使用的 JSON 字段，返回 `data.id`、`data.video_file` 和以秒为单位的 `data.duration`。随后可用 `GET /v1/audio2video/latentsync/stream?video_id=<id>` 下载成品。
+
+在上述 LatentSync 配置之外，给 OmniRT 配置 LiveTalk 的 SQLite 和共享素材目录，并确保 `PATH` 中有 `ffmpeg` 与 `ffprobe`。
+
+```bash
+export OMNIRT_LIVETALK_SQLITE_PATH=/path/to/livetalk/data/db.sqlite3
+export OMNIRT_LIVETALK_MEDIA_ROOT=/path/to/livetalk/data
+export OMNIRT_LATENTSYNC_VIDEO_OUTPUT_DIR=/path/to/omnirt/videos
+omnirt serve --host 0.0.0.0 --port 9000
+```
+
+`avatar_id` 和 `audio_id` 使用 LiveTalk 已有记录的 UUID。OmniRT 以只读方式查询数据库，读取共享目录里的源文件。输出目录默认为 `outputs/latentsync-compat`。配置了 OmniRT API Key 时，创建和下载请求都应发送 `X-API-Key` 或 Bearer Token。
+
+```bash
+curl -fsS http://127.0.0.1:9000/v1/audio2video/latentsync \
+  -H 'Content-Type: application/json' \
+  -d '{"avatar_id":"<avatar-uuid>","audio_id":"<audio-uuid>","model_name":"latentsync","vformat":"mp4","fps":24}'
+
+curl -fsS 'http://127.0.0.1:9000/v1/audio2video/latentsync/stream?video_id=<id>' -o video.mp4
+```
+
+- `vformat` 支持 `mp4`、`mkv` 和 `mov`，默认 `mp4`。输出帧率支持 24、25、30 和 50 fps，默认 25 fps，也可从 `timeline.fps` 读取。
+- `timeline` 支持版本 1 的 JSON 字符串或对象，控制动作轨道、裁剪、变速和画布尺寸。有时间线时优先使用时间线。只传 `vscript` 时，按动作的 `id`、`startTime`、`duration` 和可选的 `scale_duration` 排程。
+- 驱动音轨取自 `audio_id` 指向的已混合音频。视频空档使用该形象的启用静态素材循环填充，无静态素材时使用形象源视频。LatentSync 以 25 fps 模板推理，导出时转换到指定帧率，输出为不带透明通道的视频。
 
 ## 实时 WebSocket 接入
 

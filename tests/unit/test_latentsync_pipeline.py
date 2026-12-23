@@ -153,3 +153,123 @@ def test_latentsync_async_http_job_returns_mp4_artifact(latentsync_request):
     assert job["state"] == "succeeded", job
     assert job["result"]["outputs"][0]["mime"] == "video/mp4"
     assert Path(job["result"]["outputs"][0]["path"]).is_file()
+
+
+@pytest.mark.parametrize(("vformat", "fps", "mime"), [
+    ("mp4", 24, "video/mp4"),
+    ("mkv", 50, "video/x-matroska"),
+    ("mov", 30, "video/quicktime"),
+])
+def test_livetalk_latentsync_http_accepts_timeline_and_downloads_video(
+    latentsync_request, tmp_path, monkeypatch, vformat, fps, mime,
+):
+    import json
+    import shutil
+    import sqlite3
+    import subprocess
+    from uuid import uuid4
+
+    import imageio.v2 as imageio
+    from imageio_ffmpeg import get_ffmpeg_exe
+
+    testclient = pytest.importorskip("fastapi.testclient")
+    from omnirt.server import create_app
+
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe or not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg and ffprobe are required by the LiveTalk media pipeline")
+    _, script = latentsync_request
+    script.write_text(
+        """from pathlib import Path
+import subprocess
+import sys
+from imageio_ffmpeg import get_ffmpeg_exe
+
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+subprocess.run([
+    get_ffmpeg_exe(), '-v', 'error', '-i', args['--video_path'], '-i', args['--audio_path'],
+    '-c:v', 'copy', '-c:a', 'aac', '-shortest', args['--video_out_path'],
+], check=True)
+""",
+        encoding="utf-8",
+    )
+    root = tmp_path / "shared media"
+    root.mkdir()
+    save_video_frames(root / "avatar.mp4", np.zeros((5, 16, 16, 3), dtype=np.uint8), fps=25)
+    red = np.zeros((25, 16, 16, 3), dtype=np.uint8)
+    red[:, :, :, 0] = 255
+    save_video_frames(root / "motion.mp4", red, fps=25)
+    subprocess.run([
+        get_ffmpeg_exe(), "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=0.6",
+        "-ar", "16000", str(root / "drive.wav"),
+    ], check=True)
+    avatar_id, audio_id, motion_id, other_motion_id = (uuid4() for _ in range(4))
+    database = tmp_path / "db.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.executescript("""
+            CREATE TABLE digital_human_avatar (id TEXT, video_file TEXT, status INTEGER);
+            CREATE TABLE digital_human_audio (id TEXT, audio_file TEXT, status INTEGER);
+            CREATE TABLE digital_human_framesequence
+                (id TEXT, avatar_id TEXT, video_file TEXT, status INTEGER, isstatic INTEGER);
+        """)
+        connection.execute("INSERT INTO digital_human_avatar VALUES (?, 'avatar.mp4', 1)", (avatar_id.hex,))
+        connection.execute("INSERT INTO digital_human_audio VALUES (?, 'drive.wav', 1)", (str(audio_id),))
+        connection.executemany(
+            "INSERT INTO digital_human_framesequence VALUES (?, ?, 'motion.mp4', 1, 0)",
+            [(motion_id.hex, avatar_id.hex), (other_motion_id.hex, uuid4().hex)],
+        )
+    monkeypatch.setenv("OMNIRT_LIVETALK_SQLITE_PATH", str(database))
+    monkeypatch.setenv("OMNIRT_LIVETALK_MEDIA_ROOT", str(root))
+    monkeypatch.setenv("OMNIRT_LATENTSYNC_VIDEO_OUTPUT_DIR", str(tmp_path / "videos"))
+
+    clip = {
+        "kind": "video", "source": {"id": str(motion_id)}, "track": 1, "start": 0.25, "duration": 0.5,
+        "source_start": 0.2, "source_end": 0.45, "playback_rate": 0.5,
+    }
+    timeline = {
+        "version": 1, "resolution": {"width": 32, "height": 32}, "fps": fps, "duration": 1.2,
+        "clips": [{"kind": "audio", "source": {"id": "already-mixed"}}, clip],
+    }
+    body = {
+        "avatar_id": str(avatar_id), "audio_id": str(audio_id),
+        "model_name": "latentsync", "vformat": vformat, "fps": fps,
+    }
+    route = "/v1/audio2video/latentsync"
+    with testclient.TestClient(create_app()) as client:
+        missing = client.post(route, json={**body, "timeline": {
+            **timeline, "clips": [{**clip, "source": {"id": str(other_motion_id)}}],
+        }})
+        assert missing.status_code == 404
+        assert client.get(f"{route}/stream", params={"video_id": str(uuid4())}).status_code == 404
+        assert client.post(route, json={**body, "vscript": "{"}).status_code == 422
+        vscript = json.dumps([{"id": str(motion_id), "startTime": 0.25, "duration": 0.5}])
+        # Like LiveTalk, timeline takes precedence over the separate legacy script.
+        response = client.post(route, json={**body, "timeline": json.dumps(timeline), "vscript": vscript})
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert data["duration"] == pytest.approx(1.2, abs=0.08)
+        downloaded = client.get(data["video_file"])
+        assert downloaded.status_code == 200
+        assert downloaded.headers["content-type"] == mime
+        assert f'{data["id"]}.{vformat}' in downloaded.headers["content-disposition"]
+        if vformat == "mp4":
+            legacy = client.post(route, json={
+                **body, "vscript": json.dumps([
+                    {"id": str(motion_id), "startTime": 0.25, "duration": 0.25, "scale_duration": 0.75},
+                ]),
+            })
+            assert legacy.status_code == 200, legacy.text
+            assert legacy.json()["data"]["duration"] == pytest.approx(1.0, abs=0.08)
+
+    result = tmp_path / f"downloaded.{vformat}"
+    result.write_bytes(downloaded.content)
+    metadata = json.loads(subprocess.check_output([
+        ffprobe, "-v", "error", "-show_streams", "-of", "json", str(result),
+    ], text=True))["streams"]
+    assert {stream["codec_type"] for stream in metadata} == {"video", "audio"}
+    video = next(stream for stream in metadata if stream["codec_type"] == "video")
+    assert (video["width"], video["height"], video["r_frame_rate"]) == (32, 32, f"{fps}/1")
+    with imageio.get_reader(str(result)) as reader:
+        assert reader.get_data(round(0.1 * fps))[:, :, 0].mean() < 20
+        assert reader.get_data(round(0.5 * fps))[:, :, 0].mean() > 200
+        assert reader.get_data(round(fps))[:, :, 0].mean() < 20
