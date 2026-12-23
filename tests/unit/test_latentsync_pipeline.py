@@ -173,8 +173,16 @@ def test_livetalk_latentsync_http_accepts_timeline_and_downloads_video(
     from imageio_ffmpeg import get_ffmpeg_exe
 
     testclient = pytest.importorskip("fastapi.testclient")
+    from omnirt.models.latentsync import media
     from omnirt.server import create_app
 
+    run_media_command = media._run
+
+    def run_without_force_divisible_by(*command):
+        assert all("force_divisible_by" not in argument for argument in command)
+        return run_media_command(*command)
+
+    monkeypatch.setattr(media, "_run", run_without_force_divisible_by)
     ffprobe = shutil.which("ffprobe")
     if not ffprobe or not shutil.which("ffmpeg"):
         pytest.skip("FFmpeg and ffprobe are required by the LiveTalk media pipeline")
@@ -196,7 +204,7 @@ subprocess.run([
     root = tmp_path / "shared media"
     root.mkdir()
     save_video_frames(root / "avatar.mp4", np.zeros((5, 16, 16, 3), dtype=np.uint8), fps=25)
-    red = np.zeros((25, 16, 16, 3), dtype=np.uint8)
+    red = np.zeros((25, 18, 38, 3), dtype=np.uint8)
     red[:, :, :, 0] = 255
     save_video_frames(root / "motion.mp4", red, fps=25)
     subprocess.run([
@@ -271,5 +279,8 @@ subprocess.run([
     assert (video["width"], video["height"], video["r_frame_rate"]) == (32, 32, f"{fps}/1")
     with imageio.get_reader(str(result)) as reader:
         assert reader.get_data(round(0.1 * fps))[:, :, 0].mean() < 20
-        assert reader.get_data(round(0.5 * fps))[:, :, 0].mean() > 200
+        motion = reader.get_data(round(0.5 * fps))[:, :, 0]
+        assert motion[12:20, :].mean() > 200
+        assert motion[:4, :].mean() < 20
+        assert motion[-4:, :].mean() < 20
         assert reader.get_data(round(fps))[:, :, 0].mean() < 20

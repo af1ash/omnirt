@@ -102,8 +102,10 @@ def prepare_media(
         info, _ = _probe(reference, "v:0")
         resolution = (info["width"] // 2 * 2, info["height"] // 2 * 2)
     width, height = resolution
+    # Fit the display aspect ratio and keep both dimensions even for yuv420p.
     canvas = (
-        f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+        f"scale=w='max(2,trunc(min({width},{height}*dar)/2)*2)':"
+        f"h='max(2,trunc(min({height},{width}/dar)/2)*2)',"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
 
