@@ -6,7 +6,7 @@ from pathlib import Path
 from uuid import UUID
 
 from omnirt.media.audio import write_driving_wav
-from omnirt.media.timeline import MotionClip, render_timeline
+from omnirt.media.timeline import MotionClip, render_template
 
 MODEL_FPS = 25
 MODEL_SAMPLE_RATE = 16000
@@ -22,14 +22,12 @@ def prepare_media(
     clips: list[MotionClip],
     duration: float,
     resolution: tuple[int, int] | None,
-    vformat: str = "mp4",
 ) -> tuple[Path, Path]:
     driving_audio = directory / "driving.wav"
     audio_samples = write_driving_wav(audio, driving_audio, sample_rate=MODEL_SAMPLE_RATE)
 
-    template = directory / f"template.{vformat}"
-    frame_count = render_timeline(
-        template,
+    template, frame_count = render_template(
+        directory,
         clips=clips,
         sequences=sequences,
         static_sources=(sequences[identifier] for identifier in static_ids),
@@ -37,9 +35,7 @@ def prepare_media(
         duration=duration,
         resolution=resolution,
         fps=MODEL_FPS,
-        vformat=vformat,
         audio=driving_audio,
-        mux_audio=False,
     )
     aligned_samples = frame_count * MODEL_SAMPLE_RATE // MODEL_FPS
     if aligned_samples > audio_samples:

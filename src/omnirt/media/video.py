@@ -25,10 +25,14 @@ class VideoFormat:
 
 
 VIDEO_FORMATS = {
-    "mp4": VideoFormat("mp4", "libx264", "yuv420p", "video/mp4", mux_options={"movflags": "+faststart"}),
-    "mkv": VideoFormat("matroska", "ffv1", "yuv420p", "video/x-matroska"),
+    "mp4": VideoFormat(
+        "mp4", "libx264", "yuv420p", "video/mp4", codec_options={"crf": "14"}, mux_options={"movflags": "+faststart"},
+    ),
+    "mkv": VideoFormat("matroska", "ffv1", "bgr0", "video/x-matroska"),
     "mov": VideoFormat("mov", "prores_ks", "yuv422p10le", "video/quicktime", codec_options={"profile": "3"}),
 }
+# The model reads RGB frames from this intermediate. Keep full chroma and avoid a lossy H.264 generation.
+_RGB_TEMPLATE_MP4 = VideoFormat("mp4", "libx264rgb", "rgb24", "video/mp4", codec_options={"crf": "0"})
 _ALPHA_VIDEO_FORMATS = {
     "mkv": VideoFormat("matroska", "ffv1", "bgra", "video/x-matroska"),
     "mov": VideoFormat(
@@ -66,6 +70,8 @@ def write_video(
     audio: Path | None = None,
     preserve_alpha: bool = False,
     audio_min_duration: Fraction = Fraction(0),
+    lossless_rgb: bool = False,
+    lossless_yuv: str | None = None,
 ) -> int:
     """Encode a frame iterator, with optional audio from a mixed audio or video file."""
     if vformat not in VIDEO_FORMATS:
@@ -76,7 +82,11 @@ def write_video(
     if any(size < 2 or size % 2 for size in resolution):
         raise ValueError("Video dimensions must be positive even numbers.")
     profile = VIDEO_FORMATS[vformat]
-    if preserve_alpha:
+    if lossless_yuv is not None:
+        profile = VideoFormat(profile.container, "libx264", lossless_yuv, profile.mime, codec_options={"crf": "0"})
+    elif lossless_rgb and vformat == "mp4":
+        profile = _RGB_TEMPLATE_MP4
+    elif preserve_alpha:
         profile = _ALPHA_VIDEO_FORMATS.get(vformat, profile)
     frame_time_base = 1 / Fraction(fps)
 
@@ -89,6 +99,13 @@ def write_video(
         video.pix_fmt = profile.pix_fmt
         video.codec_context.sample_aspect_ratio = Fraction(1)
         video.codec_context.time_base = frame_time_base
+        if lossless_yuv is not None:
+            first = next(frames, None)
+            if first is None:
+                raise ValueError("Video has no frames to encode.")
+            frames = chain((first,), frames)
+            video.codec_context.colorspace = first.colorspace
+            video.codec_context.color_range = first.color_range
 
         audio_stream = None
         audio_frames = iter(())
@@ -109,7 +126,8 @@ def write_video(
 
         frame_count = 0
         for frame_count, frame in enumerate(frames, start=1):
-            frame = frame.reformat(width=width, height=height, format=profile.pix_fmt)
+            if (frame.width, frame.height, frame.format.name) != (width, height, profile.pix_fmt):
+                frame = frame.reformat(width=width, height=height, format=profile.pix_fmt, interpolation="LANCZOS")
             frame.pts = frame_count - 1
             frame.time_base = frame_time_base
             for packet in video.encode(frame):

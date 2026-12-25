@@ -9,10 +9,12 @@ import heapq
 from itertools import cycle, islice, repeat
 import math
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Iterable, Iterator, Mapping
 from uuid import UUID
 
 import numpy as np
+from PIL import Image
 
 from omnirt.media._av import pyav
 from omnirt.media.audio import audio_duration
@@ -77,18 +79,23 @@ def _motion_frames(decoded, path: Path, source_fps, clip: MotionClip, start: int
     current = next(decoded, None)
     if current is None:
         raise ValueError(f"Video source has no decoded frames: {path.name}")
-    origin = current.time or 0
+
+    def timestamp(frame, index):
+        if frame.pts is None or frame.time_base is None:
+            return index / float(source_fps)
+        return float(frame.pts * frame.time_base)
+
+    origin = timestamp(current, 0)
 
     def remaining():
         for index, frame in enumerate(decoded, start=1):
-            timestamp = index / float(source_fps) if frame.time is None else frame.time - origin
-            yield timestamp, frame
+            yield timestamp(frame, index) - origin, frame
 
     timed = remaining()
     upcoming = next(timed, None)
     for index in range(start, stop):
-        timestamp = clip.source_start + max(0, index / fps - clip.start) * clip.playback_rate
-        while upcoming and upcoming[0] <= timestamp + 1e-8:
+        source_time = clip.source_start + max(0, index / fps - clip.start) * clip.playback_rate
+        while upcoming and upcoming[0] <= source_time + 1e-8:
             if clip.source_end is not None and upcoming[0] >= clip.source_end - 1e-8:
                 break
             current = upcoming[1]
@@ -113,15 +120,41 @@ def _fit_canvas(av, frame, resolution: tuple[int, int], sample_aspect_ratio, *, 
     width, height = resolution
     turns = frame.rotation // 90 if frame.rotation % 90 == 0 else 0
     swap_axes = turns % 2 != 0
-    aspect = frame.width / frame.height * float(sample_aspect_ratio or 1)
-    if swap_axes:
-        aspect = 1 / aspect
-    fitted_width = max(2, int(min(width, height * aspect)) // 2 * 2)
-    fitted_height = max(2, int(min(height, width / aspect)) // 2 * 2)
+    source_width, source_height = (frame.height, frame.width) if swap_axes else (frame.width, frame.height)
+    pixel_aspect = float(sample_aspect_ratio or 1)
+    if pixel_aspect == 1 and width - source_width in (0, 1) and height - source_height in (0, 1):
+        # Pad odd dimensions for the encoder without resampling the source.
+        fitted_width, fitted_height = source_width, source_height
+    else:
+        aspect = frame.width * pixel_aspect / frame.height
+        if swap_axes:
+            aspect = 1 / aspect
+        fitted_width = max(1, round(min(width, height * aspect)))
+        fitted_height = max(1, round(min(height, width / aspect)))
     scaled_width, scaled_height = (fitted_height, fitted_width) if swap_axes else (fitted_width, fitted_height)
     pixel_format = "rgba" if preserve_alpha else "rgb24"
-    scaled = frame.reformat(width=scaled_width, height=scaled_height, format=pixel_format)
-    if not turns and (fitted_width, fitted_height) == resolution:
+    same_size = (frame.width, frame.height) == (scaled_width, scaled_height)
+    fills_canvas = not turns and (fitted_width, fitted_height) == resolution
+    # Untagged YUV defaults to limited-range BT.601 in the output encoder.
+    default_colors = frame.colorspace in (0, 2, 5, 6) and frame.color_range != 2
+    if same_size and fills_canvas and not preserve_alpha and default_colors:
+        # Let the encoder consume matching YUV planes directly, avoiding a YUV -> RGB -> YUV round trip.
+        return frame
+
+    reformatter = av.video.reformatter.VideoReformatter()
+    scaled = reformatter.reformat(
+        frame, format=pixel_format, src_color_range=frame.color_range,
+        src_colorspace="ITU709" if frame.colorspace == 1 else "ITU601", dst_colorspace="ITU601",
+    )
+    if not same_size:
+        if preserve_alpha:
+            # Pillow resamples premultiplied RGBA so hidden colors do not bleed into visible edges.
+            image = Image.fromarray(scaled.to_ndarray())
+            resized = image.resize((scaled_width, scaled_height), Image.Resampling.LANCZOS)
+            scaled = av.VideoFrame.from_ndarray(np.asarray(resized), format="rgba")
+        else:
+            scaled = scaled.reformat(width=scaled_width, height=scaled_height, interpolation="LANCZOS")
+    if fills_canvas:
         return scaled
 
     pixels = np.rot90(scaled.to_ndarray(), k=turns)
@@ -132,21 +165,7 @@ def _fit_canvas(av, frame, resolution: tuple[int, int], sample_aspect_ratio, *, 
     return av.VideoFrame.from_ndarray(image, format=pixel_format)
 
 
-def render_timeline(
-    target: Path,
-    *,
-    clips: Iterable[MotionClip],
-    sequences: Mapping[str | UUID, Path],
-    static_sources: Iterable[Path] = (),
-    fallback: Path | None = None,
-    duration: float = 0,
-    resolution: tuple[int, int] | None = None,
-    fps: int = 25,
-    vformat: str | None = None,
-    audio: Path | None = None,
-    mux_audio: bool = True,
-) -> int:
-    """Render to the longer of the driving audio and the scheduled motions."""
+def _schedule(clips, sequences, static_sources, fallback, duration, fps, audio):
     if type(fps) is not int or fps < 1:
         raise ValueError("Timeline frame rate must be a positive integer.")
     clips = tuple(clips)
@@ -177,8 +196,143 @@ def render_timeline(
             raise ValueError(f"Timeline gap at {start / fps:.3f}s requires static or avatar source footage.")
         spans.append((start, stop, clip, path))
 
+    return spans, frame_count
+
+
+def _samples(av, spans, fps, *, packets=False):
+    last = None
+    for start, stop, clip, path in spans:
+        if path is None:
+            yield from repeat(last, stop - start)
+            continue
+        with av.open(str(path)) as source:
+            stream = _video_stream(source, path)
+            source_fps = stream.average_rate or stream.guessed_rate or fps
+            if packets:
+                decoded = (packet for packet in source.demux(stream) if packet.size)
+            else:
+                decoded = decode_video_frames(av, source, stream)
+            with closing(decoded):
+                samples = (
+                    _gap_frames(decoded, path, source_fps, stop - start, fps)
+                    if clip is None
+                    else _motion_frames(decoded, path, source_fps, clip, start, stop, fps)
+                )
+                for sample in samples:
+                    last = sample, stream.sample_aspect_ratio
+                    yield last
+
+
+def _copy_intra_frames(av, target, spans, fps, reference):
+    """Remux independent frames, including repeated poses, with new timeline timestamps."""
+    time_base = Fraction(1, fps)
+    with TemporaryDirectory(prefix=".render-", dir=target.parent) as work:
+        staged = Path(work) / target.name
+        with av.open(str(reference)) as source, av.open(str(staged), "w") as output:
+            stream = _video_stream(source, reference)
+            video = output.add_stream_from_template(stream, opaque=True)
+            video.codec_context.codec_tag = stream.codec_context.codec_tag
+            with closing(_samples(av, spans, fps, packets=True)) as samples:
+                for index, (original, _) in enumerate(samples):
+                    if not original.is_keyframe:
+                        raise ValueError("Timeline packet copy requires independent video frames.")
+                    packet = av.Packet(bytes(original))
+                    packet.stream = video
+                    packet.time_base = time_base
+                    packet.pts = packet.dts = index
+                    packet.duration = 1
+                    packet.is_keyframe = True
+                    output.mux(packet)
+        staged.replace(target)
+
+
+def render_template(
+    directory: Path,
+    *,
+    clips: Iterable[MotionClip],
+    sequences: Mapping[str | UUID, Path],
+    static_sources: Iterable[Path] = (),
+    fallback: Path | None = None,
+    duration: float = 0,
+    resolution: tuple[int, int] | None = None,
+    fps: int = 25,
+    audio: Path | None = None,
+) -> tuple[Path, int]:
+    """Build a model input in the motion source container, independently of the final export."""
+    spans, count = _schedule(clips, sequences, static_sources, fallback, duration, fps, audio)
+    paths = list(dict.fromkeys(path for _, _, _, path in spans if path is not None))
+    motions = [path for _, _, clip, path in spans if clip is not None]
+    candidates = motions + paths
+    reference = next((path for path in candidates if path.suffix.lower() == ".mov"), candidates[0])
+    vformat = reference.suffix.lower().lstrip(".")
+    if vformat not in ("mp4", "mkv", "mov"):
+        vformat = "mkv"
+    target = directory / f"template.{vformat}"
     with pyav() as av:
-        reference = fallback or (static[0] if static else spans[0][3])
+        formats = set()
+        dimensions = set()
+        for path in paths:
+            with av.open(str(path)) as source:
+                stream = _video_stream(source, path)
+                codec = stream.codec_context
+                dimensions.add((stream.width, stream.height))
+                formats.add((
+                    codec.name, codec.codec_tag, stream.pix_fmt, stream.sample_aspect_ratio, codec.extradata,
+                    codec.colorspace, codec.color_range, codec.color_primaries, codec.color_trc,
+                ))
+        compatible = len(dimensions) == 1 and len(formats) == 1
+        codec_name, _, pixel_format, *_ = next(iter(formats))
+        if compatible and vformat == "mov" and codec_name in {"prores", "mjpeg", "png", "qtrle"}:
+            _copy_intra_frames(av, target, spans, fps, reference)
+            return target, count
+
+        # Inter-frame video needs decoding for arbitrary cuts. Keep its native YUV planes
+        # and use lossless encoding when they can be passed directly to x264.
+        if compatible and vformat in {"mov", "mp4"} and pixel_format in {"yuv420p", "yuv422p", "yuv444p"}:
+            with closing(_samples(av, spans, fps)) as samples:
+                write_video(
+                    target, (frame for frame, _ in samples), fps=fps, resolution=next(iter(dimensions)),
+                    vformat=vformat, lossless_yuv=pixel_format,
+                )
+            return target, count
+
+    # A single video stream needs a common canvas for mixed-size assets.
+    if len(dimensions) == 1:
+        resolution = next(iter(dimensions))
+    _render(target, spans, count, reference, resolution, fps, vformat, None, lossless_rgb=True)
+    return target, count
+
+
+def render_timeline(
+    target: Path,
+    *,
+    clips: Iterable[MotionClip],
+    sequences: Mapping[str | UUID, Path],
+    static_sources: Iterable[Path] = (),
+    fallback: Path | None = None,
+    duration: float = 0,
+    resolution: tuple[int, int] | None = None,
+    fps: int = 25,
+    vformat: str | None = None,
+    audio: Path | None = None,
+    mux_audio: bool = True,
+    lossless_rgb: bool = False,
+) -> int:
+    """Render through the end of the audio or motions, whichever is longer.
+
+    Set lossless_rgb for MP4 intermediates that will be decoded into RGB by a model.
+    """
+    static_sources = tuple(static_sources)
+    spans, frame_count = _schedule(clips, sequences, static_sources, fallback, duration, fps, audio)
+    reference = fallback or (static_sources[0] if static_sources else spans[0][3])
+    return _render(
+        target, spans, frame_count, reference, resolution, fps,
+        vformat or target.suffix.lower().lstrip(".") or "mp4", audio if mux_audio else None, lossless_rgb,
+    )
+
+
+def _render(target, spans, frame_count, reference, resolution, fps, vformat, audio, lossless_rgb):
+    with pyav() as av:
         used_paths = dict.fromkeys(path for _, _, _, path in spans if path is not None)
         paths_to_probe = dict.fromkeys((reference, *used_paths)) if resolution is None else used_paths
         preserve_alpha = False
@@ -193,38 +347,21 @@ def render_timeline(
                     width, height = first.width, first.height
                     if first.rotation % 180 == 90:
                         width, height = height, width
-                    resolution = (max(2, width // 2 * 2), max(2, height // 2 * 2))
+                    resolution = (width + width % 2, height + height % 2)
                 if path in used_paths and (frame_has_alpha(first) or stream.metadata.get("alpha_mode") == "1"):
                     preserve_alpha = True
             if preserve_alpha:
                 break
 
         def frames():
-            last_frame = None
-            for start, stop, clip, path in spans:
-                if path is None:
-                    # With no static source, hold the last pose over the audio tail.
-                    yield from repeat(last_frame, stop - start)
-                    continue
-                with av.open(str(path)) as source:
-                    stream = _video_stream(source, path)
-                    source_fps = stream.average_rate or stream.guessed_rate or fps
-                    with closing(decode_video_frames(av, source, stream)) as decoded:
-                        samples = (
-                            _gap_frames(decoded, path, source_fps, stop - start, fps)
-                            if clip is None
-                            else _motion_frames(decoded, path, source_fps, clip, start, stop, fps)
-                        )
-                        for frame in samples:
-                            last_frame = _fit_canvas(
-                                av, frame, resolution, stream.sample_aspect_ratio, preserve_alpha=preserve_alpha,
-                            )
-                            yield last_frame
+            with closing(_samples(av, spans, fps)) as samples:
+                for frame, aspect in samples:
+                    yield _fit_canvas(av, frame, resolution, aspect, preserve_alpha=preserve_alpha)
 
         with closing(frames()) as scheduled:
             return write_video(
                 target, scheduled, fps=fps, resolution=resolution,
-                vformat=vformat or target.suffix.lower().lstrip(".") or "mp4",
-                audio=audio if mux_audio else None, preserve_alpha=preserve_alpha,
-                audio_min_duration=Fraction(frame_count, fps),
+                vformat=vformat,
+                audio=audio, preserve_alpha=preserve_alpha,
+                audio_min_duration=Fraction(frame_count, fps), lossless_rgb=lossless_rgb,
             )

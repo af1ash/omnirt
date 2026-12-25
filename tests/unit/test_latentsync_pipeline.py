@@ -196,22 +196,20 @@ with wave.open(args['--audio_path'], 'rb') as driving:
     assert any(driving.readframes(9600))
     assert driving.readframes(audio_samples - 9600) == bytes(2 * (audio_samples - 9600))
 video_path = Path(args['--video_path'])
-assert video_path.suffix == "." + __FORMAT__
+assert video_path.suffix == ".mov"
 template = json.loads(subprocess.check_output([
     "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
     "-show_entries", "stream=codec_name,nb_read_frames,pix_fmt", "-of", "json", str(video_path),
 ], text=True))["streams"][0]
-assert template["codec_name"] == __CODEC__
+assert template["codec_name"] == "prores"
 assert template["nb_read_frames"] == str(audio_samples // 640)
-assert ("a" in template["pix_fmt"]) == (__FORMAT__ != "mp4")
+assert "a" in template["pix_fmt"]
 subprocess.run([
     get_ffmpeg_exe(), '-v', 'error', '-i', args['--video_path'], '-i', args['--audio_path'],
     '-vf', 'drawbox=x=14:y=14:w=4:h=4:color=green:t=fill',
     '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', args['--video_out_path'],
 ], check=True)
-""".replace("__FORMAT__", repr(vformat)).replace(
-            "__CODEC__", repr({"mp4": "h264", "mkv": "ffv1", "mov": "prores"}[vformat]),
-        ),
+""",
         encoding="utf-8",
     )
     root = tmp_path / "shared media"

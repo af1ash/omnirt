@@ -131,7 +131,8 @@ curl -fsS 'http://127.0.0.1:9000/v1/audio2video/latentsync/stream?video_id=<id>'
 - `vformat` 支持 `mp4`、`mkv` 和 `mov`，默认 `mp4`。输出帧率支持 24、25、30 和 50 fps，默认 25 fps，也可从 `timeline.fps` 读取。
 - `timeline` 支持版本 1 的 JSON 字符串或对象，控制动作轨道、裁剪、变速和画布尺寸。有时间线时优先使用时间线。只传 `vscript` 时，按动作的 `id`、`startTime`、`duration` 和可选的 `scale_duration` 排程。
 - 模板时长取 `audio_id` 对应的混合音频和最后一个动作结束时间中的较大值，并向上对齐到 25 fps 的整帧。音频较短时补静音，画面较短时用静态素材或形象源视频补帧。如果没有这两类素材，音频尾段保持最后一帧画面。
-- 模板使用请求的 `vformat`，成片按请求的输出帧率导出。透明素材可用 MKV（FFV1）或 MOV（ProRes 4444）保留 alpha 通道。MP4 使用 H.264 编码并忽略 alpha 通道。如果 LatentSync 的中间结果丢失 alpha，OmniRT 会按输出帧率将模板的 alpha 合回 MKV 或 MOV 成片。
+- 模板优先沿用实际参与时间线的 MOV 素材格式。规格一致的 ProRes MOV 直接复制选中的压缩帧，只调整时间戳，保留源尺寸和透明通道。兼容的 H.264 素材按原 YUV 像素格式无损编码。素材尺寸不一致时，按时间线画布合成。
+- `vformat` 控制最终成片。MP4 使用 H.264 4:2:0，忽略 alpha 通道。如果 LatentSync 的中间结果丢失 alpha，OmniRT 会按输出帧率将模板的 alpha 合回 MKV 或 MOV 成片。
 
 其他模型也可以直接调用 `omnirt.media.timeline.render_timeline`，传入已解析的视频路径、动作片段和可选的混合音频。PyAV 将 MP4 编码为 H.264、MKV 编码为 FFV1、MOV 编码为 ProRes 422 HQ。Python API 省略 `vformat` 时按目标文件后缀选择格式。传入混合音频时，取音频时长和动作结束时间里的较大值。未传音频时，按时间线长度和动作结束时间渲染。
 
